@@ -11,6 +11,7 @@ RAM note: sized for Kaggle's ~13GB kernel — 100k docs truncated to 20k chars
 
 import argparse
 import os
+import sys
 
 from datasets import load_dataset
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
@@ -54,6 +55,13 @@ def main():
     tok.save(args.out)
     print(f"saved {args.out} | vocab {tok.get_vocab_size()} | "
           f"eot id {tok.token_to_id(EOT)}")
+
+    # HF datasets' streaming stack leaves background threads that crash during
+    # interpreter finalization (PyGILState_Release). Everything is written and
+    # flushed above, so bypass finalization rather than exit non-zero.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":

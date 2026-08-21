@@ -16,6 +16,7 @@ import argparse
 import itertools
 import json
 import os
+import sys
 
 import numpy as np
 
@@ -133,6 +134,13 @@ def main():
         json.dump(meta, f, indent=2)
     print(f"done: val {val_w.total:,} tokens / {val_bytes:,} bytes | "
           f"train {train_w.total:,} tokens")
+
+    # HF datasets' streaming stack leaves background threads that crash during
+    # interpreter finalization (PyGILState_Release). Everything is written and
+    # flushed above, so bypass finalization rather than exit non-zero.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":

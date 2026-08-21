@@ -30,24 +30,49 @@ def run(cmd, **kw):
     return subprocess.run(cmd, cwd=REPO, **kw).returncode
 
 
+def data_complete(path):
+    """A usable dataset needs meta.json + a val shard + >=1 train shard, and
+    the token counts in meta must match what was actually written. Guards
+    against reusing a half-written directory from a crashed prep run."""
+    meta_p = os.path.join(path, "meta.json")
+    if not (os.path.exists(meta_p) and glob.glob(os.path.join(path, "val_*.bin"))
+            and glob.glob(os.path.join(path, "train_*.bin"))):
+        return False
+    try:
+        meta = json.load(open(meta_p))
+    except (json.JSONDecodeError, OSError):
+        return False
+    on_disk = lambda pat: sum(os.path.getsize(f) for f in
+                              glob.glob(os.path.join(path, pat))) // 2  # uint16
+    for pat, key in (("val_*.bin", "val_tokens"), ("train_*.bin", "train_tokens")):
+        if key not in meta or on_disk(pat) != meta[key]:
+            print(f"[data] incomplete: {pat} has {on_disk(pat):,} tokens, "
+                  f"meta says {meta.get(key)}", flush=True)
+            return False
+    return True
+
+
 def resolve_data(data_dir):
     """Attached Kaggle dataset > already-prepared local shards > prepare now."""
     for p in sorted(glob.glob("/kaggle/input/*")):
-        if os.path.exists(os.path.join(p, "meta.json")) and \
-           glob.glob(os.path.join(p, "train_*.bin")):
+        if data_complete(p):
             print(f"[data] using attached Kaggle dataset: {p}", flush=True)
             return p
-    if glob.glob(os.path.join(data_dir, "train_*.bin")):
+    if data_complete(data_dir):
         print(f"[data] reusing prepared shards: {data_dir}", flush=True)
         return data_dir
     print(f"[data] preparing FineWeb into {data_dir} (first run; slow)", flush=True)
     tok = os.path.join(data_dir, "tokenizer.json")
     if not os.path.exists(tok):
-        if run([sys.executable, "train_tokenizer.py", "--out", tok]):
-            sys.exit("tokenizer training failed")
-    if run([sys.executable, "prepare_data.py", "--tokenizer", tok,
-            "--out-dir", data_dir]):
-        sys.exit("data preparation failed")
+        run([sys.executable, "train_tokenizer.py", "--out", tok])
+        if not os.path.exists(tok):
+            sys.exit("tokenizer training failed: no tokenizer.json produced")
+    run([sys.executable, "prepare_data.py", "--tokenizer", tok,
+         "--out-dir", data_dir])
+    # Verify by artifact, not exit code: HF streaming can crash at teardown
+    # after the data is fully written.
+    if not data_complete(data_dir):
+        sys.exit("data preparation failed: artifacts missing or incomplete")
     print("\n[data] TIP: save this notebook version, then add its output as a "
           "Kaggle Dataset and attach it next time to skip tokenization "
           "(and pin the split across experiments).", flush=True)

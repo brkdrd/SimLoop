@@ -6,6 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import json
 import numpy as np
 import torch
 
@@ -160,5 +161,24 @@ assert all(np.isfinite(list(v.values())).tolist())
 print(f"[10] MLP predictor: consist={parts['consist'].item():+.4f}, "
       f"val_obj={v['val_obj']:+.4f}, budget w/ h: "
       f"{SimLoop(SimLoopConfig(predictor_hidden=96)).num_params():,}  OK")
+
+# 11. data_complete(): accepts a valid dir, rejects every partial state
+from run_all import data_complete
+
+with tempfile.TemporaryDirectory() as td:
+    assert not data_complete(td), "empty dir accepted"
+    np.arange(100, dtype=np.uint16).tofile(os.path.join(td, "val_000.bin"))
+    np.arange(500, dtype=np.uint16).tofile(os.path.join(td, "train_000.bin"))
+    assert not data_complete(td), "missing meta.json accepted"
+    meta = {"val_tokens": 100, "train_tokens": 500}
+    json.dump(meta, open(os.path.join(td, "meta.json"), "w"))
+    assert data_complete(td), "valid dir rejected"
+    # meta/disk mismatch = prep died midway through the train shards
+    json.dump({"val_tokens": 100, "train_tokens": 999}, open(os.path.join(td, "meta.json"), "w"))
+    assert not data_complete(td), "token-count mismatch accepted"
+    json.dump(meta, open(os.path.join(td, "meta.json"), "w"))
+    os.remove(os.path.join(td, "val_000.bin"))
+    assert not data_complete(td), "missing val shard accepted"
+print("[11] data_complete: rejects empty/no-meta/mismatch/no-val, accepts valid  OK")
 
 print("\nALL SMOKE TESTS PASSED")
