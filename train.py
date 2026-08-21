@@ -98,10 +98,14 @@ def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
     collect = need_diag or t.progress_weight > 0
     za, sa = model.forward_loops(z0, n + 1, grad_checkpoint=t.grad_checkpoint,
                                  collect=collect)
-    zb, _ = model.forward_loops(z0, n + 1, grad_checkpoint=t.grad_checkpoint)
-    pa, pb = model.post(za), model.post(zb)
-    parts = {"consist": _consist(model, pa, pb)}
-    loss = t.consist_weight * parts["consist"]
+    pa = model.post(za)
+    parts = {}
+    loss = torch.zeros((), device=x.device, dtype=torch.float32)
+    if t.consist_weight > 0:
+        # second dropout branch only exists to serve the consistency term
+        zb, _ = model.forward_loops(z0, n + 1, grad_checkpoint=t.grad_checkpoint)
+        parts["consist"] = _consist(model, pa, model.post(zb))
+        loss = loss + t.consist_weight * parts["consist"]
     if t.ce_weight > 0:
         logits = model.logits(za)
         parts["ce"] = F.cross_entropy(logits.reshape(-1, logits.shape[-1]),

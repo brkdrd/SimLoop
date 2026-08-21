@@ -98,7 +98,7 @@ def verdict(out_dir, tail=10):
     recs = [r for r in recs if "diag_std_ratio" in r][-tail:]
     if not recs:
         return None
-    mean = lambda k: sum(r[k] for r in recs) / len(recs)
+    mean = lambda k: sum(r.get(k, float("nan")) for r in recs) / len(recs)
     std, step, cons = mean("diag_std_ratio"), mean("diag_rel_step"), mean("consist")
     if std < STD_BAD:
         state = "COLLAPSED"

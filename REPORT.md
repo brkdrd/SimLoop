@@ -96,3 +96,77 @@ tests whether predictor asymmetry ALONE fixes collapse, cleanly separated
 from E2's explicit variance/progress pressure. Since E1 collapsed by step
 21, both run first as ~10M-token probes (`--max-tokens 10000000`); the full
 100M budget goes to whichever holds std_ratio up.
+
+---
+
+## E2: `phase1b_vicreg` — consistency + VICReg + progress hinge
+
+**Result: collapse solved, but the representations carry no measurable
+linguistic content. The preregistered "empty solution" prediction was
+confirmed.** 10M-token probe, 611 steps, ~73 min on Kaggle T4.
+
+### Change from E1
+
+Model byte-identical. Loss only: `var_weight` 0 -> 25, `cov_weight` 0 -> 1,
+`progress_weight` 0 -> 1, `progress_margin` 0.5 -> 0.05,
+`best_metric` val_consistency -> val_obj.
+
+### Training dynamics (contrast with E1 at matched steps)
+
+| step | E1 std_ratio | **E2 std_ratio** | E1 rel_step | **E2 rel_step** | E2 consist |
+|---|---|---|---|---|---|
+| 1   | 0.941 | 0.941 | 0.044  | 0.044 | -0.894 |
+| 21  | 0.194 | **0.768** | 0.020  | 0.043 | -0.906 |
+| 61  | 0.054 | **0.857** | 0.014  | 0.062 | -0.841 |
+| 301 | ~0.023| **0.997** | ~0.010 | 0.067 | -0.550 |
+| 601 | ~0.001| **0.997** | ~1e-4  | 0.049 | -0.848 |
+
+Collapse never occurred. `erank` reached ~360/384; `var` fell to ~1e-5 and
+`cov` to ~0.05 (both terms satisfied); the progress hinge was inactive
+(~0) at most steps, i.e. the loop moved more than the 0.05 margin on its
+own. `state_norm` stayed at 19.6-20.8 (natural scale sqrt(384)=19.6) — no
+norm drift, unlike E1's 19.6->27.
+
+### Evaluation (best.pt, k=1..24, val 1,539,584 tokens)
+
+| k | ce | ppl | bpb | cumulative gain |
+|---|---|---|---|---|
+| 1  | 9.8639 | 19223.9 | 3.4491 | — |
+| 3  | 9.8447 | 18857.6 | 3.4424 | 52% |
+| 8  | 9.8332 | 18643.2 | 3.4384 | 83% |
+| 16 | 9.8281 | 18547.3 | 3.4366 | 97% |
+| 24 | 9.8271 | 18530.0 | 3.4363 | 100% |
+
+### Findings
+
+1. **The anti-collapse terms work.** Both E1 failure modes are gone. As an
+   intervention on the stated problem this is a clean success.
+2. **CE is worse than uniform.** ln(16384)=9.7041; the model sits at 9.827.
+   Expected with `ce_weight=0` (the tied head is untrained, so its logits
+   are arbitrary, and arbitrary loses to uniform in expectation). The
+   consequence matters: **ppl/bpb here cannot measure representation
+   quality**, so E2 is neither confirmed nor refuted by these numbers.
+3. **Total k=1->24 gain is 0.037 nats, and it saturates.** 52% by k=3, 83%
+   by k=8, 97% by k=16 — the Huginn-shaped curve the project exists to
+   defeat, reproduced under the SSL objective. Later loops still move
+   (rel_step 0.022 at k=24) but buy almost nothing.
+4. **No abstraction hierarchy.** Probe gap (within- minus across-category
+   cosine) peaks at 0.0056 at k=7 and decays to 0.0004 by k=24 — against
+   the hypothesis that depth merges chair/table into furniture. NOT a
+   refutation of the idea: a model never trained to predict anything has no
+   reason to build semantic categories. The hypothesis is untestable until
+   CE is on.
+5. **Preregistered prediction confirmed.** E1's report entry predicted that
+   E2 could satisfy consistency + variance + progress simultaneously while
+   computing nothing useful (e.g. a per-loop fixed rotation). All four
+   metrics are satisfied; the k-sweep and probe show no content. This is
+   what that solution looks like.
+
+### Decision
+
+The missing piece is not another SSL variant — it is a **baseline**. There
+is still no CE-trained model in this repo, so there is no reference ppl,
+and no evidence about whether loop saturation even occurs at this scale.
+Next: `configs/base_ce.json` (consist 0, ce 1, anytime-CE at the sampled
+depth, everything else identical) to establish the ppl-vs-K curve that
+every later claim must be measured against.
