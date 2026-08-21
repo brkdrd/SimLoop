@@ -1,0 +1,105 @@
+"""CPU smoke test: exercises the real train/eval code paths on synthetic
+tokens. No network, no GPU. Run: python tests/smoke.py"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import numpy as np
+import torch
+
+from simloop.data import TokenBins
+from simloop.model import SimLoop, SimLoopConfig
+from train import TrainConfig, loss_step, sample_pair_depth, validate, save_ckpt
+
+torch.manual_seed(0)
+rng = np.random.default_rng(0)
+device = torch.device("cpu")
+
+# 1. default config respects the parameter budget
+default_model = SimLoop(SimLoopConfig())
+n = default_model.num_params()
+assert n <= 10_000_000, f"over budget: {n:,}"
+print(f"[1] default config params: {n:,} <= 10M  OK")
+del default_model
+
+# 2. tiny model, synthetic data
+mcfg = SimLoopConfig(vocab_size=512, d_model=64, n_layers=2, n_heads=2,
+                     n_kv_heads=1, head_dim=32, d_mlp=128, max_seq_len=64,
+                     dropout=0.1)
+t = TrainConfig(K=6, n_min=1, batch_size=4, seq_len=64, grad_checkpoint=True,
+                val_batches=2)
+model = SimLoop(mcfg).train()
+bins = TokenBins.from_arrays([rng.integers(0, 512, 20_000)])
+val_bins = TokenBins.from_arrays([rng.integers(0, 512, 2_000)])
+
+# 3. pair depth sampling in range and weighted
+ns = [sample_pair_depth(rng, t) for _ in range(500)]
+assert min(ns) >= t.n_min and max(ns) <= t.K - 1
+assert np.mean(ns) > (t.n_min + t.K - 1) / 2 - 0.5, "later-depth weighting missing"
+print(f"[3] pair depths in [{min(ns)}, {max(ns)}], mean {np.mean(ns):.2f}  OK")
+
+# 4. a few real optimizer steps, phase-1 loss (consistency only)
+opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+for i in range(4):
+    x, y = bins.sample(rng, t.batch_size, t.seq_len)
+    n_pair = sample_pair_depth(rng, t)
+    loss, parts, diag = loss_step(model, x, y, t, n_pair, need_diag=True)
+    assert torch.isfinite(loss), f"non-finite loss at step {i}"
+    opt.zero_grad()
+    loss.backward()
+    gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    assert torch.isfinite(gn) and gn > 0, "no gradient signal"
+    opt.step()
+    print(f"[4] step {i}: n={n_pair} consist={parts['consist'].item():+.4f} "
+          f"gnorm={gn:.3f} std_ratio={diag['std_ratio']:.3f} "
+          f"erank={diag['erank']:.1f} rel_step={diag['rel_step']:.3f}")
+
+# 5. all optional loss terms exercised
+t_full = TrainConfig(K=6, batch_size=4, seq_len=64, ce_weight=1.0,
+                     var_weight=1.0, cov_weight=0.04, progress_weight=1.0,
+                     progress_alpha=0.9, grad_checkpoint=False)
+x, y = bins.sample(rng, 4, 64)
+loss, parts, _ = loss_step(model, x, y, t_full, 3)
+assert {"consist", "ce", "var", "cov", "progress"} <= set(parts)
+assert torch.isfinite(loss)
+loss.backward()
+print(f"[5] full loss parts: " +
+      " ".join(f"{k}={v.item():.3f}" for k, v in parts.items()) + "  OK")
+
+# 6. validate() runs and is deterministic across calls
+v1 = validate(model, val_bins, mcfg, t, device)
+v2 = validate(model, val_bins, mcfg, t, device)
+assert abs(v1["val_consistency"] - v2["val_consistency"]) < 1e-6, "val RNG not fixed"
+print(f"[6] validate: consistency={v1['val_consistency']:+.4f} "
+      f"ppl={v1['val_ppl']:.1f} (deterministic)  OK")
+
+# 7. checkpoint roundtrip preserves the function
+ckpt_path = os.path.join(os.environ.get("SMOKE_TMP", "/tmp"), "smoke_ckpt.pt")
+save_ckpt(ckpt_path, model, opt, mcfg, t, 4, 1024, v1["val_consistency"])
+ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+model2 = SimLoop(SimLoopConfig(**ck["model_cfg"]))
+model2.load_state_dict(ck["model"])
+model.eval(), model2.eval()
+x, _ = val_bins.sample(rng, 2, 64)
+with torch.no_grad():
+    za, _ = model.forward_loops(model.embed(x), 6)
+    zb, _ = model2.forward_loops(model2.embed(x), 6)
+assert torch.allclose(model.logits(za), model2.logits(zb), atol=1e-6)
+os.remove(ckpt_path)
+print("[7] checkpoint roundtrip exact  OK")
+
+# 8. eval-style streaming sweep: per-k nll finite, states nested across k
+with torch.no_grad():
+    x, y = next(val_bins.sequential_batches(2, 64))
+    z = model.embed(x)
+    for k in range(6):
+        z = model.step(z)
+        lg = model.logits(z)
+        ce = torch.nn.functional.cross_entropy(
+            lg.reshape(-1, lg.shape[-1]), y.reshape(-1))
+        assert torch.isfinite(ce)
+print("[8] per-k eval sweep finite  OK")
+
+print("\nALL SMOKE TESTS PASSED")

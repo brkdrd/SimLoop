@@ -1,0 +1,275 @@
+#!/usr/bin/env python
+"""Phase-1 SimLoop training: siamese loop-consistency on a looped Qwen3-style
+block. See CLAUDE.md section 6.
+
+Per optimizer step:
+  * sample ONE pair depth n with P(n) proportional to (n+1)**pair_power,
+    n in [n_min, K-1]; the matched depth is n+1 (fix: one pair per batch,
+    weighted toward later depths);
+  * run TWO forward passes of the same batch with independent dropout masks
+    (the augmentation), each for n+1 loops;
+  * symmetric SimSiam loss between post-RMSNorm states at depth n+1, per
+    token, stop-grad on the target side (fix: matched depth, symmetrized).
+
+Off by default (phase-1 = consistency only): ce_weight (anytime CE at the
+sampled depth), var/cov (VICReg fallback vs batch collapse), progress
+(anti-fixed-point hinge, per-loop weight alpha**n).
+
+Token accounting: unique data tokens consumed = batch*seq per optimizer step
+(both branches see the SAME tokens; the second pass costs FLOPs, not budget).
+Training stops at max_tokens (task cap: 100M).
+"""
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import shutil
+import time
+from dataclasses import asdict, dataclass
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from simloop.data import TokenBins
+from simloop.losses import (consistency_loss, covariance_loss, diagnostics,
+                            progress_loss, variance_loss)
+from simloop.model import SimLoop, SimLoopConfig
+
+
+@dataclass
+class TrainConfig:
+    K: int = 16                 # max loop depth reached during training
+    n_min: int = 1              # min pair index n (matched depth = n+1)
+    pair_power: float = 1.0     # P(n) ~ (n+1)**pair_power
+    batch_size: int = 32
+    grad_accum: int = 1
+    seq_len: int = 512
+    max_tokens: int = 100_000_000
+    lr: float = 1e-3
+    min_lr_ratio: float = 0.1
+    warmup_steps: int = 300
+    weight_decay: float = 0.1
+    beta1: float = 0.9
+    beta2: float = 0.95
+    grad_clip: float = 1.0
+    consist_weight: float = 1.0
+    ce_weight: float = 0.0
+    var_weight: float = 0.0
+    cov_weight: float = 0.0
+    progress_weight: float = 0.0
+    progress_margin: float = 0.5
+    progress_alpha: float = 1.0  # per-loop decay of progress weight
+    grad_checkpoint: bool = True
+    log_every: int = 20
+    eval_every: int = 500
+    val_batches: int = 16
+    ckpt_every: int = 1000
+    best_metric: str = "val_consistency"  # lower is better
+    seed: int = 1337
+
+
+def load_config(path):
+    with open(path) as f:
+        d = json.load(f)
+    return SimLoopConfig(**d["model"]), TrainConfig(**d["train"])
+
+
+def sample_pair_depth(rng, t: TrainConfig):
+    ns = np.arange(t.n_min, t.K)
+    w = (ns + 1.0) ** t.pair_power
+    return int(rng.choice(ns, p=w / w.sum()))
+
+
+def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
+    """One siamese forward at pair depth n. Returns (loss, parts, diag)."""
+    z0 = model.embed(x)
+    collect = need_diag or t.progress_weight > 0
+    za, sa = model.forward_loops(z0, n + 1, grad_checkpoint=t.grad_checkpoint,
+                                 collect=collect)
+    zb, _ = model.forward_loops(z0, n + 1, grad_checkpoint=t.grad_checkpoint)
+    pa, pb = model.post(za), model.post(zb)
+    parts = {"consist": consistency_loss(pa, pb)}
+    loss = t.consist_weight * parts["consist"]
+    if t.ce_weight > 0:
+        logits = model.logits(za)
+        parts["ce"] = F.cross_entropy(logits.reshape(-1, logits.shape[-1]),
+                                      y.reshape(-1))
+        loss = loss + t.ce_weight * parts["ce"]
+    if t.var_weight > 0:
+        parts["var"] = variance_loss(pa)
+        loss = loss + t.var_weight * parts["var"]
+    if t.cov_weight > 0:
+        parts["cov"] = covariance_loss(pa)
+        loss = loss + t.cov_weight * parts["cov"]
+    if t.progress_weight > 0:
+        parts["progress"] = progress_loss(model.post(sa[-2]), pa, t.progress_margin)
+        loss = loss + t.progress_weight * (t.progress_alpha ** n) * parts["progress"]
+    diag = None
+    if need_diag:
+        diag = diagnostics(model.post(sa[-2]).detach(), pa.detach())
+    return loss, parts, diag
+
+
+@torch.no_grad()
+def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
+    """val_consistency: dropout ON (it IS the augmentation) with forked, fixed
+    RNG so the metric is comparable across evals. val_ce/ppl: dropout OFF,
+    deterministic, at depth K."""
+    was_training = model.training
+    devices = list(range(torch.cuda.device_count())) if device.type == "cuda" else []
+    model.train()
+    cons = []
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(seed)
+        if devices:
+            torch.cuda.manual_seed_all(seed)
+        for x, _ in val_bins.sequential_batches(t.batch_size, t.seq_len, t.val_batches):
+            x = x.to(device)
+            z0 = model.embed(x)
+            za, _ = model.forward_loops(z0, t.K)
+            zb, _ = model.forward_loops(z0, t.K)
+            cons.append(consistency_loss(model.post(za), model.post(zb)).item())
+    model.eval()
+    nll, ntok = 0.0, 0
+    for x, y in val_bins.sequential_batches(t.batch_size, t.seq_len, t.val_batches):
+        x, y = x.to(device), y.to(device)
+        z, _ = model.forward_loops(model.embed(x), t.K)
+        logits = model.logits(z)
+        nll += F.cross_entropy(logits.reshape(-1, logits.shape[-1]),
+                               y.reshape(-1), reduction="sum").item()
+        ntok += y.numel()
+    model.train(was_training)
+    ce = nll / max(ntok, 1)
+    return {"val_consistency": float(np.mean(cons)), "val_ce": ce,
+            "val_ppl": math.exp(min(ce, 20.0))}
+
+
+def save_ckpt(path, model, opt, mcfg, tcfg, step, tokens_seen, best_val):
+    torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
+                "model_cfg": asdict(mcfg), "train_cfg": asdict(tcfg),
+                "step": step, "tokens_seen": tokens_seen, "best_val": best_val},
+               path)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--data-dir", default="data")
+    ap.add_argument("--out-dir", default=None)
+    ap.add_argument("--resume", default=None, help="checkpoint to resume from")
+    args = ap.parse_args()
+
+    mcfg, t = load_config(args.config)
+    out_dir = args.out_dir or os.path.join(
+        "out", os.path.splitext(os.path.basename(args.config))[0])
+    os.makedirs(out_dir, exist_ok=True)
+    shutil.copy(args.config, os.path.join(out_dir, "config.json"))
+    tok_path = os.path.join(args.data_dir, "tokenizer.json")
+    if os.path.exists(tok_path):
+        shutil.copy(tok_path, os.path.join(out_dir, "tokenizer.json"))
+
+    torch.manual_seed(t.seed)
+    np_rng = np.random.default_rng(t.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(t.seed)
+        torch.set_float32_matmul_precision("high")
+
+    train_bins = TokenBins.from_dir(args.data_dir, "train")
+    val_bins = TokenBins.from_dir(args.data_dir, "val")
+
+    model = SimLoop(mcfg).to(device)
+    n_params = model.num_params()
+    assert n_params <= 10_000_000, f"param budget exceeded: {n_params:,}"
+    print(f"params: {n_params:,} | device: {device} | "
+          f"train tokens on disk: {train_bins.total_tokens:,}")
+
+    decay = [p for p in model.parameters() if p.dim() >= 2]
+    no_decay = [p for p in model.parameters() if p.dim() < 2]
+    opt = torch.optim.AdamW(
+        [{"params": decay, "weight_decay": t.weight_decay},
+         {"params": no_decay, "weight_decay": 0.0}],
+        lr=t.lr, betas=(t.beta1, t.beta2), fused=device.type == "cuda")
+
+    tokens_per_step = t.batch_size * t.seq_len * t.grad_accum
+    total_steps = t.max_tokens // tokens_per_step
+    step, tokens_seen, best_val = 0, 0, float("inf")
+
+    if args.resume:
+        ck = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["opt"])
+        step, tokens_seen = ck["step"], ck["tokens_seen"]
+        best_val = ck.get("best_val", float("inf"))
+        print(f"resumed at step {step}, {tokens_seen:,} tokens")
+
+    def lr_at(s):
+        if s < t.warmup_steps:
+            return t.lr * (s + 1) / t.warmup_steps
+        prog = (s - t.warmup_steps) / max(1, total_steps - t.warmup_steps)
+        min_lr = t.lr * t.min_lr_ratio
+        return min_lr + 0.5 * (t.lr - min_lr) * (1 + math.cos(math.pi * min(prog, 1.0)))
+
+    autocast = (torch.autocast("cuda", dtype=torch.bfloat16)
+                if device.type == "cuda" else contextlib.nullcontext())
+    log_f = open(os.path.join(out_dir, "log.jsonl"), "a")
+    model.train()
+    t0 = time.time()
+
+    while tokens_seen < t.max_tokens:
+        lr = lr_at(step)
+        for g in opt.param_groups:
+            g["lr"] = lr
+        n = sample_pair_depth(np_rng, t)
+        need_diag = step % t.log_every == 0
+        opt.zero_grad(set_to_none=True)
+        parts_acc, diag = {}, None
+        for micro in range(t.grad_accum):
+            x, y = train_bins.sample(np_rng, t.batch_size, t.seq_len)
+            x, y = x.to(device), y.to(device)
+            with autocast:
+                loss, parts, d = loss_step(model, x, y, t, n,
+                                           need_diag=need_diag and micro == 0)
+            (loss / t.grad_accum).backward()
+            diag = d or diag
+            for k, v in parts.items():
+                parts_acc[k] = parts_acc.get(k, 0.0) + v.item() / t.grad_accum
+        torch.nn.utils.clip_grad_norm_(model.parameters(), t.grad_clip)
+        opt.step()
+        tokens_seen += tokens_per_step
+        step += 1
+
+        if need_diag:
+            rec = {"step": step, "tokens": tokens_seen, "lr": lr, "pair_n": n,
+                   "elapsed_s": round(time.time() - t0, 1), **parts_acc,
+                   **{f"diag_{k}": v for k, v in (diag or {}).items()}}
+            print(json.dumps(rec))
+            log_f.write(json.dumps(rec) + "\n")
+            log_f.flush()
+
+        if step % t.eval_every == 0 or tokens_seen >= t.max_tokens:
+            val = validate(model, val_bins, mcfg, t, device)
+            rec = {"step": step, "tokens": tokens_seen, **val}
+            print("VAL " + json.dumps(rec))
+            log_f.write(json.dumps(rec) + "\n")
+            log_f.flush()
+            metric = val[t.best_metric]
+            if metric < best_val:
+                best_val = metric
+                save_ckpt(os.path.join(out_dir, "best.pt"), model, opt, mcfg, t,
+                          step, tokens_seen, best_val)
+
+        if step % t.ckpt_every == 0 or tokens_seen >= t.max_tokens:
+            save_ckpt(os.path.join(out_dir, "latest.pt"), model, opt, mcfg, t,
+                      step, tokens_seen, best_val)
+
+    save_ckpt(os.path.join(out_dir, "final.pt"), model, opt, mcfg, t,
+              step, tokens_seen, best_val)
+    print(f"done: {step} steps, {tokens_seen:,} tokens, best {t.best_metric}={best_val:.4f}")
+
+
+if __name__ == "__main__":
+    main()

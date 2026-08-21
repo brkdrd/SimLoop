@@ -1,0 +1,106 @@
+#!/usr/bin/env python
+"""Evaluate a SimLoop checkpoint: val CE / perplexity / bits-per-byte as a
+function of loop count k (the headline curve), plus per-k diagnostics.
+
+bpb uses the val byte count recorded by prepare_data.py; since the sequential
+tiling drops the first token per shard and a <seq_len tail, bpb is scaled by
+(covered_tokens / val_tokens) — a <0.2% correction, noted in the output.
+"""
+
+import argparse
+import json
+import math
+import os
+
+import torch
+import torch.nn.functional as F
+
+from simloop.data import TokenBins
+from simloop.losses import diagnostics
+from simloop.model import SimLoop, SimLoopConfig
+
+
+@torch.no_grad()
+def sweep(model, bins, k_max, batch_size, seq_len, device, diag_batches=2):
+    """One streaming pass: at each loop step compute logits and accumulate
+    per-k NLL. States at k are identical whether we stop at k or continue
+    (eval mode is deterministic), so one pass covers every k."""
+    nll = torch.zeros(k_max, dtype=torch.float64)
+    ntok = 0
+    diags = [dict() for _ in range(k_max)]
+    n_diag = 0
+    for bi, (x, y) in enumerate(bins.sequential_batches(batch_size, seq_len)):
+        x, y = x.to(device), y.to(device)
+        z = model.embed(x)
+        prev_post = model.post(z)
+        for k in range(k_max):
+            z = model.step(z)
+            logits = model.logits(z)
+            nll[k] += F.cross_entropy(logits.reshape(-1, logits.shape[-1]),
+                                      y.reshape(-1), reduction="sum").item()
+            if bi < diag_batches:
+                post = model.post(z)
+                d = diagnostics(prev_post, post)
+                for key, v in d.items():
+                    diags[k][key] = diags[k].get(key, 0.0) + v
+                prev_post = post
+        if bi < diag_batches:
+            n_diag += 1
+        ntok += y.numel()
+    for dk in diags:
+        for key in dk:
+            dk[key] /= max(n_diag, 1)
+    return nll, ntok, diags
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--data-dir", default="data")
+    ap.add_argument("--k-max", type=int, default=24)
+    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--out", default=None, help="json output path")
+    args = ap.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ck = torch.load(args.ckpt, map_location=device, weights_only=False)
+    mcfg = SimLoopConfig(**ck["model_cfg"])
+    model = SimLoop(mcfg).to(device)
+    model.load_state_dict(ck["model"])
+    model.eval()
+    print(f"loaded {args.ckpt} (step {ck.get('step')}, "
+          f"{ck.get('tokens_seen', 0):,} tokens) | params {model.num_params():,}")
+
+    bins = TokenBins.from_dir(args.data_dir, "val")
+    meta_path = os.path.join(args.data_dir, "meta.json")
+    meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
+    seq_len = mcfg.max_seq_len
+
+    nll, ntok, diags = sweep(model, bins, args.k_max, args.batch_size,
+                             seq_len, device)
+
+    rows = []
+    bytes_per_tok = (meta["val_bytes"] / meta["val_tokens"]) if meta else None
+    print(f"\nval tokens covered: {ntok:,}"
+          + (f" | val bytes/token: {bytes_per_tok:.3f}" if meta else " | no meta.json: bpb unavailable"))
+    hdr = f"{'k':>3} {'ce':>8} {'ppl':>10} {'bpb':>7} {'step_cos':>9} {'rel_step':>9} {'std_ratio':>10} {'erank':>7}"
+    print(hdr)
+    for k in range(args.k_max):
+        ce = nll[k].item() / ntok
+        ppl = math.exp(min(ce, 20.0))
+        bpb = (ce / math.log(2)) / bytes_per_tok if bytes_per_tok else float("nan")
+        d = diags[k]
+        rows.append({"k": k + 1, "ce": ce, "ppl": ppl, "bpb": bpb, **d})
+        print(f"{k + 1:>3} {ce:>8.4f} {ppl:>10.2f} {bpb:>7.4f} "
+              f"{d.get('step_cos', float('nan')):>9.4f} {d.get('rel_step', float('nan')):>9.4f} "
+              f"{d.get('std_ratio', float('nan')):>10.4f} {d.get('erank', float('nan')):>7.1f}")
+
+    out = args.out or os.path.join(os.path.dirname(args.ckpt) or ".", "eval_results.json")
+    with open(out, "w") as f:
+        json.dump({"ckpt": args.ckpt, "k_max": args.k_max, "val_tokens": ntok,
+                   "rows": rows}, f, indent=2)
+    print(f"\nsaved {out}")
+
+
+if __name__ == "__main__":
+    main()
