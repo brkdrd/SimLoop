@@ -4,9 +4,10 @@ experiments. This is the file the Kaggle notebook calls, so all pipeline
 logic lives here (in the repo, updated by git pull) rather than in notebook
 cells, which go stale once pasted into Kaggle's editor.
 
-  python3 run_all.py                       # default probe plan
-  python3 run_all.py --experiments phase1b_vicreg --max-tokens 100000000
-  python3 run_all.py --full                # no token override (config budget)
+  python3 run_all.py                       # E2 probe (10M tokens)
+  python3 run_all.py --full                # E2 at the full 100M budget
+  python3 run_all.py --experiments phase1c_mlp_predictor   # E3 instead
+  python3 run_all.py --experiments phase1b_vicreg,phase1c_mlp_predictor
 """
 
 import argparse
@@ -17,7 +18,9 @@ import subprocess
 import sys
 
 REPO = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_PLAN = ["phase1b_vicreg", "phase1c_mlp_predictor"]
+# Default experiment. E3 (predictor asymmetry) is available via
+#   python3 run_all.py --experiments phase1c_mlp_predictor
+DEFAULT_PLAN = ["phase1b_vicreg"]
 
 # Verdict thresholds, calibrated on E1 (healthy at init ~1.0; E1 hit 0.19 by
 # step 21 and 0.006 by step 421).
