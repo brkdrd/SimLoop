@@ -56,7 +56,7 @@ def progress_loss(z_prev, z_next, margin=0.5):
     return F.relu(margin - step).mean()
 
 
-def loop_ce(z_prev, z_next, tau=1.0, mode="ce"):
+def loop_ce(z_prev, z_next, tau=1.0, mode="ce", cap=0.0):
     """Cross-entropy between consecutive loop states, treated as
     distributions over the feature dimension (softmax at temperature tau).
 
@@ -66,15 +66,23 @@ def loop_ce(z_prev, z_next, tau=1.0, mode="ce"):
     which is anti-idempotent by construction — unlike a displacement hinge,
     a pure rotation does not satisfy it for free.
 
-    Note CE is dominated by H(p_n) when states are near-uniform across
-    dimensions (~5.45 of 5.5 at init, d=384), so H and KL are returned
-    separately for logging; mode="kl" isolates the divergence.
+    WARNING (E4, measured): mode="ce" is actively harmful. H(p) is maximal
+    exactly when the softmax is uniform, i.e. when z is a CONSTANT vector —
+    which RMSNorm preserves and which is simultaneously total batch collapse
+    and total idempotence. E4 drove H to 5.945/5.9506 (99.9% of ceiling)
+    while KL fell to 6.7e-6 and std_ratio to 0.0099. Use mode="kl", which
+    has no such degenerate maximum. `cap` saturates the maximization.
     """
     p = F.softmax(z_prev.float() / tau, dim=-1)
     logq = F.log_softmax(z_next.float() / tau, dim=-1)
     ce = -(p * logq).sum(-1).mean()
     h = -(p * p.clamp_min(1e-12).log()).sum(-1).mean()
-    return (ce if mode == "ce" else ce - h), h.detach(), (ce - h).detach()
+    val = ce if mode == "ce" else ce - h
+    if cap > 0:
+        # saturate: "keep states at least this far apart", not "as far as
+        # possible". Prevents the maximization from inflating state norms.
+        val = torch.clamp(val, max=cap)
+    return val, h.detach(), (ce - h).detach()
 
 
 @torch.no_grad()

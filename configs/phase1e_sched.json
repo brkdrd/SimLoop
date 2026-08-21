@@ -41,11 +41,12 @@
     "ckpt_every": 1000,
     "best_metric": "val_obj",
     "seed": 1337,
-    "loop_ce_weight": 0.2,
+    "loop_ce_weight": 1.0,
     "loop_ce_tau": 1.0,
     "loop_ce_alpha": 1.0,
-    "loop_ce_mode": "ce",
+    "loop_ce_mode": "kl",
     "depth_schedule": "power",
-    "depth_schedule_power": 1.0
+    "depth_schedule_power": 1.0,
+    "loop_ce_cap": 2.0
   }
 }

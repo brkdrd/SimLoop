@@ -66,6 +66,7 @@ class TrainConfig:
     loop_ce_tau: float = 1.0     # softmax temperature over the feature dim
     loop_ce_alpha: float = 1.0   # per-loop decay: weight *= alpha**n
     loop_ce_mode: str = "ce"     # "ce" = H(p_n)+KL; "kl" = divergence only
+    loop_ce_cap: float = 0.0     # >0: saturate the maximized term at this value
     # Depth schedule: trades repulsion (loop_ce) for consistency as depth
     # grows. "power" gives w_rep(n) = n**-p, w_cons(n) = 1 - n**-p.
     depth_schedule: str = "none"   # "none" | "power"
@@ -148,7 +149,8 @@ def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
         parts["progress"] = progress_loss(model.post(sa[-2]), pa, t.progress_margin)
         loss = loss + t.progress_weight * (t.progress_alpha ** n) * parts["progress"]
     if t.loop_ce_weight > 0:
-        val, h, kl = loop_ce(model.post(sa[-2]), pa, t.loop_ce_tau, t.loop_ce_mode)
+        val, h, kl = loop_ce(model.post(sa[-2]), pa, t.loop_ce_tau,
+                             t.loop_ce_mode, t.loop_ce_cap)
         parts["loop_ce"], parts["loop_ce_h"], parts["loop_ce_kl"] = val, h, kl
         # subtracted: this term is MAXIMIZED
         loss = loss - (t.loop_ce_weight * w_rep * (t.loop_ce_alpha ** n)) * val
@@ -182,7 +184,7 @@ def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
             cov_l.append(covariance_loss(pa).item())
             if t.loop_ce_weight > 0:
                 lce.append(loop_ce(model.post(sa[-2]), pa, t.loop_ce_tau,
-                                   t.loop_ce_mode)[0].item())
+                                   t.loop_ce_mode, t.loop_ce_cap)[0].item())
     model.eval()
     nll, ntok = 0.0, 0
     for x, y in val_bins.sequential_batches(t.batch_size, t.seq_len, t.val_batches):
@@ -261,7 +263,10 @@ def main():
     if t.loop_ce_weight > 0:
         print(f"  loop_ce:   weight={t.loop_ce_weight} (MAXIMIZED) "
               f"mode={t.loop_ce_mode} tau={t.loop_ce_tau} "
-              f"alpha={t.loop_ce_alpha}")
+              f"alpha={t.loop_ce_alpha} cap={t.loop_ce_cap}")
+        if t.loop_ce_mode == "ce":
+            print("  !! WARNING: loop_ce mode='ce' drove E4 to a constant-vector "
+                  "collapse (H -> ln d while KL -> 0). Prefer mode='kl'.")
     if t.depth_schedule != "none":
         ex = " | ".join(f"n={k}: rep={depth_weights(k, t)[0]:.3f} "
                         f"cons={depth_weights(k, t)[1]:.3f}"

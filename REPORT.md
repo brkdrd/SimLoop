@@ -212,8 +212,10 @@ every later claim must be measured against.
 
 ## E4: `phase1d_loopce` — consistency + maximized loop cross-entropy
 
-**Status: configured, not yet run.** Replaces E2's three fallback terms with
-a single anti-idempotence term of the user's design.
+**Result: collapsed, and the anti-idempotence term CAUSED the collapse
+rather than merely failing to prevent it.** Both preregistered predictions
+resolved; run stopped at step 401 (~6.6M tokens). Replaces E2's three
+fallback terms with a single anti-idempotence term of the user's design.
 
 ### Loss
 
@@ -268,6 +270,46 @@ consistency (~0.9) at init.
 3. **Idempotence should be defeated** regardless of 1-2: `loop_ce_kl` going
    to ~0 is the signature of a fixed point, and the term directly opposes it.
 
+### Outcome
+
+| step | loop_ce | H | KL | std_ratio | erank | step_cos |
+|---|---|---|---|---|---|---|
+| 1   | 5.446 | 5.445 | 1.1e-3 | 0.941 | 24.4 | 0.9990 |
+| 21  | 5.647 | 5.647 | 2.1e-4 | 0.205 | 28.5 | 0.9998 |
+| 61  | 5.849 | 5.848 | 4.9e-5 | 0.052 | 154.8 | 0.99990 |
+| 201 | 5.935 | 5.935 | 4.8e-6 | 0.015 | 18.5 | 0.99996 |
+| 401 | 5.945 | 5.945 | 6.7e-6 | 0.0099 | 8.8 | 0.99992 |
+
+1. **Prediction 1 confirmed: batch collapse recurred**, on a trajectory
+   nearly identical to E1 (std_ratio at step 21: E1 0.194, E4 0.205; at
+   step 61: E1 0.054, E4 0.052). loop_ce provided no cross-token pressure,
+   as the banner warned.
+2. **Prediction 2 refuted, in the worst direction.** The entropy component
+   did not act as a variance surrogate. It did the opposite:
+   **H(p) is maximal exactly when softmax(z) is uniform, i.e. when z is a
+   CONSTANT vector.** RMSNorm maps a constant vector to a constant vector,
+   so this is reachable and stable, and it is simultaneously total batch
+   collapse (all tokens identical) and total idempotence (all depths
+   identical). Verified numerically: H(constant)=5.9506=ln 384,
+   H(random N(0,1))=5.4676. E4 reached **5.945 = 99.91% of the
+   constant-vector maximum**.
+3. **Prediction 3 refuted.** Idempotence was not defeated; it was completed.
+   KL fell 1.1e-3 -> 6.7e-6 (160x) while the term reporting on it rose to
+   99.9% of ceiling. **The anti-idempotence metric was gamed by the thing
+   it was meant to prevent.**
+4. `state_norm` drifted 19.6 -> 22.7 as the RMSNorm gain grew under the
+   maximization — a second reason to saturate the term.
+
+### Lesson
+
+Maximizing CE = H(p_n) + KL(p_n||p_{n+1}) offers the optimizer two routes,
+and the cheap one (raise H) leads to the degenerate constant vector. Only
+the KL term measures what was intended. **`mode="kl"` is mandatory**; the
+`"ce"` formulation is not a weaker version of the idea but an
+anti-objective. This generalizes E2's lesson: an anti-idempotence term must
+be constructed so that no degenerate state maximizes it — displacement
+fails to rotations (E2), CE fails to constant vectors (E4).
+
 ---
 
 ## E5: `phase1e_sched` — depth-scheduled repulsion vs consistency
@@ -281,7 +323,12 @@ L(n) = w_cons(n) * consist  -  w_rep(n) * loop_ce_weight * CE(z_n, z_{n+1})
 w_rep(n)  = n**-p          w_cons(n) = 1 - n**-p          (p = 1.0)
 ```
 
-`loop_ce_weight` 0.2; var/cov/progress/ce all 0. Shallow loops are trained
+`loop_ce_weight` 1.0, `mode="kl"`, `cap=2.0`; var/cov/progress/ce all 0.
+(Originally configured with `mode="ce"` at weight 0.2; changed after E4
+showed that formulation drives a constant-vector collapse — it would have
+applied maximum pressure at exactly the shallow loops meant to preserve
+detail. The cap saturates the maximization so it cannot inflate state
+norms, as E4's 19.6 -> 22.7 norm drift did.) Shallow loops are trained
 almost purely to keep consecutive states DISTINCT (preserve detail);
 deep loops almost purely to make the two dropout branches AGREE (abstract).
 
@@ -311,6 +358,10 @@ but the intended terminal state.
 
 ### Preregistered predictions
 
+0. **Shallow depths are now the only guarded region, and only weakly.**
+   E4 showed loop_ce provides no cross-token pressure in any mode, so
+   nothing here guards batch collapse at any depth. The schedule merely
+   changes *where* the unguarded consistency term dominates.
 1. **Deep collapse is guaranteed, not risked.** As n grows the objective
    converges to pure consistency, which is exactly E1 — and E1 collapsed in
    ~20 steps with nothing opposing it. The eval k-sweep already reports
