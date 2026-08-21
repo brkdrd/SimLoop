@@ -4,6 +4,9 @@
 Leakage rule: the first --val-docs documents of the (deterministic) stream are
 the val holdout — this script SKIPS them and trains the tokenizer on the next
 --train-docs documents, which belong to the train side.
+
+RAM note: sized for Kaggle's ~13GB kernel — 100k docs truncated to 20k chars
+(~230MB corpus) is ample for a 16k-vocab BPE.
 """
 
 import argparse
@@ -19,7 +22,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--vocab-size", type=int, default=16384)
     ap.add_argument("--val-docs", type=int, default=2000)
-    ap.add_argument("--train-docs", type=int, default=200_000)
+    ap.add_argument("--train-docs", type=int, default=100_000)
+    ap.add_argument("--max-doc-chars", type=int, default=20_000,
+                    help="truncate docs for tokenizer training only (RAM cap)")
     ap.add_argument("--out", default="data/tokenizer.json")
     args = ap.parse_args()
 
@@ -33,7 +38,7 @@ def main():
         for i, doc in enumerate(it):
             if i >= args.train_docs:
                 return
-            yield doc["text"]
+            yield doc["text"][:args.max_doc_chars]
 
     tok = Tokenizer(models.BPE())
     tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)

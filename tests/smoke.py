@@ -102,4 +102,36 @@ with torch.no_grad():
         assert torch.isfinite(ce)
 print("[8] per-k eval sweep finite  OK")
 
+# 9. constant-memory shard writer: sharding, token cap, byte-exact roundtrip
+import tempfile
+
+from prepare_data import ShardWriter, encode_stream
+
+with tempfile.TemporaryDirectory() as td:
+    w = ShardWriter(td, "train", shard_tokens=1000, max_tokens=2500)
+    stream = rng.integers(0, 60_000, 4000)
+    for chunk in np.array_split(stream, 13):   # uneven adds spanning shards
+        w.add(chunk.tolist())
+    w.close()
+    assert w.done and w.total == 2500
+    parts = [np.fromfile(os.path.join(td, f"train_{i:03d}.bin"), dtype=np.uint16)
+             for i in range(3)]
+    assert [len(p) for p in parts] == [1000, 1000, 500]
+    assert np.array_equal(np.concatenate(parts), stream[:2500].astype(np.uint16))
+
+    class FakeTok:  # id per char; enough to exercise encode_stream
+        def encode_batch(self, texts):
+            class E:
+                def __init__(s, t): s.ids = [ord(c) % 256 for c in t]
+            return [E(t) for t in texts]
+
+    w2 = ShardWriter(td, "val", shard_tokens=10_000)
+    nb = encode_stream(FakeTok(), ["ab", "cde", "f"], w2, eot=255,
+                       batch_docs=2, count_bytes=True)
+    w2.close()
+    assert nb == 6 and w2.total == 9  # 6 chars + 3 EOTs
+    out = np.fromfile(os.path.join(td, "val_000.bin"), dtype=np.uint16)
+    assert out.tolist() == [97, 98, 255, 99, 100, 101, 255, 102, 255]
+print("[9] shard writer: caps, sharding, byte-exact roundtrip  OK")
+
 print("\nALL SMOKE TESTS PASSED")
