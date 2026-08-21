@@ -207,6 +207,28 @@ def main():
     print(f"params: {n_params:,} | device: {device} | "
           f"train tokens on disk: {train_bins.total_tokens:,}")
 
+    # Banner: the log must self-identify which experiment it is.
+    name = os.path.splitext(os.path.basename(args.config))[0]
+    pred = (f"MLP {mcfg.d_model}->{mcfg.predictor_hidden}->{mcfg.d_model}"
+            if mcfg.predictor_hidden > 0 else "none (extra loop, g=f)")
+    print(f"=== EXPERIMENT: {name} ===")
+    print(f"  loss:      consist={t.consist_weight} ce={t.ce_weight} "
+          f"var={t.var_weight} cov={t.cov_weight} "
+          f"progress={t.progress_weight} (margin={t.progress_margin}, "
+          f"alpha={t.progress_alpha})")
+    print(f"  predictor: {pred}")
+    print(f"  loops:     K={t.K} pairs n in [{t.n_min},{t.K - 1}] "
+          f"power={t.pair_power} | budget {t.max_tokens:,} tokens")
+    anti = (t.var_weight > 0 or t.cov_weight > 0 or t.progress_weight > 0
+            or mcfg.predictor_hidden > 0 or t.ce_weight > 0)
+    if not anti:
+        print("  !! WARNING: no anti-collapse mechanism active (no predictor, "
+              "no var/cov, no progress, no CE).")
+        print("  !! This is the E1 configuration, which collapsed by step ~21. "
+              "Did you mean configs/phase1b_vicreg.json or "
+              "configs/phase1c_mlp_predictor.json?")
+    print("=" * (len(name) + 20), flush=True)
+
     pred_ids = ({id(p) for p in model.predictor.parameters()}
                 if model.predictor is not None else set())
     body = [p for p in model.parameters() if id(p) not in pred_ids]
