@@ -121,7 +121,7 @@ def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
     was_training = model.training
     devices = list(range(torch.cuda.device_count())) if device.type == "cuda" else []
     model.train()
-    cons = []
+    cons, var_l, cov_l = [], [], []
     with torch.random.fork_rng(devices=devices):
         torch.manual_seed(seed)
         if devices:
@@ -131,7 +131,10 @@ def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
             z0 = model.embed(x)
             za, _ = model.forward_loops(z0, t.K)
             zb, _ = model.forward_loops(z0, t.K)
-            cons.append(consistency_loss(model.post(za), model.post(zb)).item())
+            pa = model.post(za)
+            cons.append(consistency_loss(pa, model.post(zb)).item())
+            var_l.append(variance_loss(pa).item())
+            cov_l.append(covariance_loss(pa).item())
     model.eval()
     nll, ntok = 0.0, 0
     for x, y in val_bins.sequential_batches(t.batch_size, t.seq_len, t.val_batches):
@@ -143,8 +146,12 @@ def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
         ntok += y.numel()
     model.train(was_training)
     ce = nll / max(ntok, 1)
-    return {"val_consistency": float(np.mean(cons)), "val_ce": ce,
-            "val_ppl": math.exp(min(ce, 20.0))}
+    v_cons, v_var, v_cov = map(lambda a: float(np.mean(a)), (cons, var_l, cov_l))
+    # weighted SSL objective on val; reduces to val_consistency when the
+    # fallback weights are zero
+    val_obj = t.consist_weight * v_cons + t.var_weight * v_var + t.cov_weight * v_cov
+    return {"val_consistency": v_cons, "val_var": v_var, "val_cov": v_cov,
+            "val_obj": val_obj, "val_ce": ce, "val_ppl": math.exp(min(ce, 20.0))}
 
 
 def save_ckpt(path, model, opt, mcfg, tcfg, step, tokens_seen, best_val):
