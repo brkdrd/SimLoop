@@ -375,6 +375,39 @@ by design. Prediction then reads out at whatever depth carries the right
 granularity, via early exit. Collapse at depth is not a failure mode here
 but the intended terminal state.
 
+### Outcome (run at commit cb5b2ce, i.e. with the pre-fix `mode="ce"`)
+
+Collapsed. std_ratio 0.941 -> 0.239 (step 21) -> 0.056 (61) -> 0.050 (81),
+with loop_ce_h climbing 5.445 -> 5.838 toward ln 384. The schedule bought
+essentially nothing.
+
+**Three-point control on the depth axis.** E1, E4 and E5 differ only in the
+anti-idempotence treatment — none, flat CE repulsion at 0.2 weight-units,
+and scheduled CE repulsion at double that — and all three collapse on the
+same curve:
+
+| step | E1 (none) | E4 (ce@0.1 flat) | E5 (ce@0.2 sched) | E2 (var/cov) |
+|---|---|---|---|---|
+| 1  | 0.9410 | 0.9410 | 0.9410 | 0.9410 |
+| 21 | 0.1942 | 0.2050 | 0.2385 | **0.7684** |
+| 41 | 0.1475 | 0.1487 | 0.1671 | **0.8080** |
+| 61 | 0.0541 | 0.0523 | 0.0558 | **0.8572** |
+| 81 | 0.0481 | 0.0460 | 0.0498 | **0.9394** |
+
+**The collapse trajectory is invariant to every depth-axis intervention
+tried, to within 0.005 at step 81.** The only run that departs from it is
+the only one with a cross-TOKEN term. This is the strongest empirical
+result in the project so far, and it is a clean separation of concerns:
+
+- Batch collapse (all tokens -> one direction) is a **cross-token** failure
+  and only cross-token terms (var/cov, a predictor, or CE) address it.
+- Idempotence (all depths -> one state) is a **cross-depth** failure and
+  loop_ce/progress address it.
+
+Reweighting along the depth axis cannot fix a cross-token failure, no
+matter how the schedule is shaped. Every experiment that omits a
+cross-token guard reproduces the same curve at ~40 GPU-minutes each.
+
 ### Preregistered predictions
 
 0. **Shallow depths are now the only guarded region, and only weakly.**
@@ -395,3 +428,29 @@ but the intended terminal state.
    wins on representation quality per loop but saturates early on the stated
    metric. Which claim is being optimized should be settled before the full
    100M-token run.
+
+---
+
+## E6: `phase1f_guarded` — the scheduled design, with the guard that works
+
+**Status: configured, not yet run.** First configuration that tests the
+depth-schedule idea in a regime where collapse is not swamping the result.
+
+E5's loss plus `var_weight=25`, `cov_weight=1`. Everything else identical:
+power-law schedule p=1.0, `loop_ce_mode="logkl"` at 0.15, ce=0,
+progress=0. Banner reads `batch-collapse=yes | depth/idempotence=yes` —
+the first phase-1 config for which both are true.
+
+**Rationale.** E1/E4/E5 established that depth-axis terms do not affect
+batch collapse; E2 established that var/cov do, and are the only thing
+tried that does. The user's schedule and the logkl repulsion are claims
+about how depth should be *used*, which cannot be evaluated while the
+representation is collapsing for an unrelated reason. This config holds the
+cross-token failure fixed so the cross-depth question becomes measurable.
+
+**What it tests.** With std_ratio held up by var/cov, does the schedule
+produce the intended structure — detail preserved at shallow k, abstraction
+at deep k? The measurements that answer it already exist: `loop_ce_kl` per
+step (idempotence defeated or not), std_ratio per k in the eval sweep
+(where the collapse front sits), and the probe's within/across category gap
+per k (whether the coarsening is semantic).
