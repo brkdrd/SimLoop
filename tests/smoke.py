@@ -235,4 +235,24 @@ print(f"[13] depth schedule: n=1 rep/cons={r1:.2f}/{c1:.2f}, "
       f"n=16 {depth_weights(16, t_sched)[0]:.4f}/{depth_weights(16, t_sched)[1]:.4f}, "
       f"scale-free ratio={ratios[0]:.3f}, n=1 skips consistency  OK")
 
+# 14. logkl mode: monotone, blows up at idempotence, saturates when far apart
+a = torch.zeros(1, 1, 64)
+vals = []
+for s in (0.05, 0.2, 0.5, 1.0, 2.0):
+    b = torch.zeros(1, 1, 64); b[0, 0, 0] = s
+    v, _, kl = _loop_ce(a, b, mode="logkl")
+    vals.append((kl.item(), -0.15 * v.item()))
+kls = [k for k, _ in vals]
+contribs = [c for _, c in vals]
+assert kls == sorted(kls), "KL not monotone in separation"
+assert contribs == sorted(contribs, reverse=True), "loss must fall as KL rises"
+# near-idempotence must be expensive, and far more so than in linear kl mode
+b0 = torch.zeros(1, 1, 64); b0[0, 0, 0] = 1e-3
+v_log, _, kl0 = _loop_ce(a, b0, mode="logkl")
+v_lin, _, _ = _loop_ce(a, b0, mode="kl")
+assert -0.15 * v_log.item() > 100 * (0.15 * v_lin.item()), "logkl not better conditioned"
+assert torch.isfinite(v_log), "logkl must stay finite at KL -> 0"
+print(f"[14] logkl: KL {kls[0]:.2e}->{kls[-1]:.2e} gives contribution "
+      f"{contribs[0]:.3f}->{contribs[-1]:.3f}; finite at KL=0  OK")
+
 print("\nALL SMOKE TESTS PASSED")

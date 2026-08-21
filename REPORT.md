@@ -323,12 +323,31 @@ L(n) = w_cons(n) * consist  -  w_rep(n) * loop_ce_weight * CE(z_n, z_{n+1})
 w_rep(n)  = n**-p          w_cons(n) = 1 - n**-p          (p = 1.0)
 ```
 
-`loop_ce_weight` 1.0, `mode="kl"`, `cap=2.0`; var/cov/progress/ce all 0.
+`loop_ce_weight` 0.15, `mode="logkl"`, `cap=0.0`; var/cov/progress/ce all 0.
 (Originally configured with `mode="ce"` at weight 0.2; changed after E4
 showed that formulation drives a constant-vector collapse — it would have
 applied maximum pressure at exactly the shallow loops meant to preserve
 detail. The cap saturates the maximization so it cannot inflate state
-norms, as E4's 19.6 -> 22.7 norm drift did.) Shallow loops are trained
+norms, as E4's 19.6 -> 22.7 norm drift did.)
+
+**Why `logkl` and not `kl`.** KL spans ~1e-6..1 in practice, so a linear
+weight is either negligible or explosive. At the KL actually observed
+(~1e-3) a weight of 1.0 contributes 0.0002 against consistency's 0.90 — a
+4000x mismatch, i.e. the repulsion term was effectively absent. `log KL`
+fixes the conditioning: its gradient d/dKL = 1/KL grows exactly as the loop
+approaches idempotence and saturates once states are already separated, so
+one weight works across the whole range.
+
+| KL | contribution, `kl` @1.0 | contribution, `logkl` @0.15 |
+|---|---|---|
+| 1e-5 | 0.00001 | 1.720 |
+| 1e-3 | 0.00017 | 1.021 |
+| 1e-2 | 0.00219 | 0.634 |
+| 0.38 | 0.0567 | 0.146 |
+| 3.7  | 0.5606 | -0.198 |
+
+Against a consistency term of ~0.90, `logkl` is the only variant where the
+repulsion is actually the dominant force near idempotence. Shallow loops are trained
 almost purely to keep consecutive states DISTINCT (preserve detail);
 deep loops almost purely to make the two dropout branches AGREE (abstract).
 

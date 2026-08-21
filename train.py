@@ -360,6 +360,16 @@ def main():
             # = collapse, lower = genuine augmentation-induced disagreement.
             if "consist" in parts_acc:
                 parts_acc["consist_cos"] = -parts_acc["consist"]
+            w_rep_l, w_cons_l = depth_weights(n, t)
+            parts_acc["w_rep"], parts_acc["w_cons"] = w_rep_l, w_cons_l
+            # what each term ACTUALLY contributes to the loss, post-weighting
+            if "consist" in parts_acc:
+                parts_acc["c_consist"] = (t.consist_weight * w_cons_l
+                                          * parts_acc["consist"])
+            if "loop_ce" in parts_acc:
+                parts_acc["c_loop_ce"] = -(t.loop_ce_weight * w_rep_l
+                                           * (t.loop_ce_alpha ** n)
+                                           * parts_acc["loop_ce"])
             rec = {"step": step, "tokens": tokens_seen, "lr": lr, "pair_n": n,
                    "elapsed_s": round(time.time() - t0, 1), **parts_acc,
                    **{f"diag_{k}": v for k, v in (diag or {}).items()}}

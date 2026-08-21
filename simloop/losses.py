@@ -60,8 +60,9 @@ def loop_ce(z_prev, z_next, tau=1.0, mode="ce", cap=0.0):
     """Cross-entropy between consecutive loop states, treated as
     distributions over the feature dimension (softmax at temperature tau).
 
-    Returns (value, H, KL) where value is CE = H(p_n) + KL(p_n || p_{n+1})
-    for mode="ce", or the KL alone for mode="kl". The caller MAXIMIZES this
+    Returns (value, H, KL). mode="ce" -> CE = H(p_n) + KL(p_n||p_{n+1});
+    "kl" -> the divergence alone; "logkl" -> log KL (recommended: KL spans
+    ~1e-6..1, so a linear weight is either negligible or explosive). The caller MAXIMIZES this
     (subtracts it from the loss): consecutive states should stay distinct,
     which is anti-idempotent by construction — unlike a displacement hinge,
     a pure rotation does not satisfy it for free.
@@ -77,12 +78,24 @@ def loop_ce(z_prev, z_next, tau=1.0, mode="ce", cap=0.0):
     logq = F.log_softmax(z_next.float() / tau, dim=-1)
     ce = -(p * logq).sum(-1).mean()
     h = -(p * p.clamp_min(1e-12).log()).sum(-1).mean()
-    val = ce if mode == "ce" else ce - h
+    kl = ce - h
+    if mode == "ce":
+        val = ce
+    elif mode == "kl":
+        val = kl
+    elif mode == "logkl":
+        # log KL is the well-conditioned form: the gradient d/dKL = 1/KL
+        # blows up exactly as the loop approaches idempotence (KL -> 0) and
+        # saturates once the states are already far apart, so a single
+        # weight works across the whole 1e-6..1 range KL actually spans.
+        val = torch.log(kl.clamp_min(1e-8))
+    else:
+        raise ValueError(f"unknown loop_ce mode: {mode}")
     if cap > 0:
         # saturate: "keep states at least this far apart", not "as far as
         # possible". Prevents the maximization from inflating state norms.
         val = torch.clamp(val, max=cap)
-    return val, h.detach(), (ce - h).detach()
+    return val, h.detach(), kl.detach()
 
 
 @torch.no_grad()
