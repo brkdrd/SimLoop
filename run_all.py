@@ -183,13 +183,15 @@ def main():
             print(f"{name:28s} (no result)")
             continue
         print(f"{name:28s} {v['state']:12s} std_ratio={v['std_ratio']:.4f} "
-              f"rel_step={v['rel_step']:.5f} consist={v['consist']:+.5f} "
+              f"rel_step={v['rel_step']:.5f} branch_cos={-v['consist']:.5f} "
               f"@ step {v['steps']} ({v['tokens']:,} tok)")
         if v["val"]:
             print(f"{'':28s} val_ppl={v['val'].get('val_ppl', float('nan')):.1f} "
                   f"val_obj={v['val'].get('val_obj', float('nan')):+.4f}")
     print("=" * 72)
-    print("std_ratio: >=0.30 healthy | 0.05-0.30 degraded | <0.05 collapsed")
+    print("std_ratio:  >=0.30 healthy | 0.05-0.30 degraded | <0.05 collapsed")
+    print("branch_cos: cosine between the two dropout branches; ~1.0 means "
+          "they are identical, i.e. collapse (E1 1.000, E4 0.9997, E2 0.849)")
     print(f"artifacts under {os.path.join(work, 'out')}", flush=True)
 
 

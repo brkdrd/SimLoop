@@ -202,9 +202,9 @@ def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
     v_lce = float(np.mean(lce)) if lce else 0.0
     val_obj = (t.consist_weight * v_cons + t.var_weight * v_var
                + t.cov_weight * v_cov - t.loop_ce_weight * v_lce)
-    return {"val_consistency": v_cons, "val_var": v_var, "val_cov": v_cov,
-            "val_loop_ce": v_lce, "val_obj": val_obj, "val_ce": ce,
-            "val_ppl": math.exp(min(ce, 20.0))}
+    return {"val_consistency": v_cons, "val_consist_cos": -v_cons,
+            "val_var": v_var, "val_cov": v_cov, "val_loop_ce": v_lce,
+            "val_obj": val_obj, "val_ce": ce, "val_ppl": math.exp(min(ce, 20.0))}
 
 
 def save_ckpt(path, model, opt, mcfg, tcfg, step, tokens_seen, best_val):
@@ -355,6 +355,11 @@ def main():
         step += 1
 
         if need_diag:
+            # consist is a LOSS (negative cosine); log the cosine too so the
+            # number reads in the natural direction: 1.0 = branches identical
+            # = collapse, lower = genuine augmentation-induced disagreement.
+            if "consist" in parts_acc:
+                parts_acc["consist_cos"] = -parts_acc["consist"]
             rec = {"step": step, "tokens": tokens_seen, "lr": lr, "pair_n": n,
                    "elapsed_s": round(time.time() - t0, 1), **parts_acc,
                    **{f"diag_{k}": v for k, v in (diag or {}).items()}}
