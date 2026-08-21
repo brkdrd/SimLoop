@@ -134,4 +134,31 @@ with tempfile.TemporaryDirectory() as td:
     assert out.tolist() == [97, 98, 255, 99, 100, 101, 255, 102, 255]
 print("[9] shard writer: caps, sharding, byte-exact roundtrip  OK")
 
+# 10. MLP predictor path: budget, asymmetric routing, train-only
+from simloop.model import PredictorMLP
+
+full = SimLoop(SimLoopConfig(predictor_hidden=96))
+assert full.num_params() <= 10_000_000, f"over budget with predictor: {full.num_params():,}"
+del full
+mp = SimLoopConfig(vocab_size=512, d_model=64, n_layers=2, n_heads=2,
+                   n_kv_heads=1, head_dim=32, d_mlp=128, max_seq_len=64,
+                   dropout=0.1, predictor_hidden=16)
+mpred = SimLoop(mp).train()
+x, y = bins.sample(rng, 4, 64)
+loss, parts, _ = loss_step(mpred, x, y, TrainConfig(K=6, batch_size=4, seq_len=64), 3)
+assert torch.isfinite(loss)
+loss.backward()
+assert all(p.grad is not None and torch.isfinite(p.grad).all()
+           for p in mpred.predictor.parameters()), "predictor got no gradient"
+mpred.eval()
+with torch.no_grad():
+    z, _ = mpred.forward_loops(mpred.embed(x), 3)
+    _ = mpred.logits(z)  # inference path never touches the predictor
+v = validate(mpred, val_bins, mp, TrainConfig(K=6, batch_size=4, seq_len=64,
+                                              val_batches=2), device)
+assert all(np.isfinite(list(v.values())).tolist())
+print(f"[10] MLP predictor: consist={parts['consist'].item():+.4f}, "
+      f"val_obj={v['val_obj']:+.4f}, budget w/ h: "
+      f"{SimLoop(SimLoopConfig(predictor_hidden=96)).num_params():,}  OK")
+
 print("\nALL SMOKE TESTS PASSED")

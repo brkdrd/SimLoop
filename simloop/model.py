@@ -31,6 +31,7 @@ class SimLoopConfig:
     rope_theta: float = 10000.0
     dropout: float = 0.1    # the augmentation for the siamese objective
     norm_eps: float = 1e-6
+    predictor_hidden: int = 0  # >0: SimSiam-style MLP predictor (train-only)
 
 
 class RMSNorm(nn.Module):
@@ -116,6 +117,21 @@ class Layer(nn.Module):
         return x
 
 
+class PredictorMLP(nn.Module):
+    """SimSiam-style bottleneck predictor h, applied to post-norm states.
+    Training-time only — discarded at inference, exactly like SimSiam's h.
+    Restores the predictor asymmetry the extra-loop predictor lacks (g=f)."""
+
+    def __init__(self, d_model, hidden):
+        super().__init__()
+        self.fc1 = nn.Linear(d_model, hidden)
+        self.ln = nn.LayerNorm(hidden)
+        self.fc2 = nn.Linear(hidden, d_model)
+
+    def forward(self, x):
+        return self.fc2(F.gelu(self.ln(self.fc1(x))))
+
+
 class SimLoop(nn.Module):
     def __init__(self, cfg: SimLoopConfig):
         super().__init__()
@@ -123,6 +139,8 @@ class SimLoop(nn.Module):
         self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.layers = nn.ModuleList(Layer(cfg) for _ in range(cfg.n_layers))
         self.norm_out = RMSNorm(cfg.d_model, cfg.norm_eps)
+        self.predictor = (PredictorMLP(cfg.d_model, cfg.predictor_hidden)
+                          if cfg.predictor_hidden > 0 else None)
         cos, sin = _rope_tables(cfg.head_dim, cfg.max_seq_len, cfg.rope_theta)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)

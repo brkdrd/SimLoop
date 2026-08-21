@@ -78,3 +78,21 @@ cross-branch consistent, variance-preserving, and moves every step. If E2
 "succeeds" on its own metrics, the test of whether the representations
 carry linguistic content is CE probing / phase 2 — not the SSL losses.
 Written down before running, so the outcome can be scored against it.
+
+### Addendum: accidental E1 replay (determinism check)
+
+A second launch mistakenly reused `configs/phase1_ssl.json` and reproduced
+E1's trajectory bit-for-bit (step 1: consist -0.8936665058135986,
+std_ratio 0.9409852623939514 — identical to 16 digits). No new information
+about the method, but it verifies end-to-end determinism of the pipeline
+under the fixed seed. Terminated early.
+
+Decision update: alongside E2 (fallback terms), add **E3
+(`phase1c_mlp_predictor`)** — a SimSiam-style bottleneck MLP predictor
+(384->96->384, +74k params, total 9.51M; train-only, constant lr, no weight
+decay), with all fallback terms at 0. Rationale: the extra-loop predictor
+has g=f, which is SimSiam's no-predictor ablation (known to collapse); E3
+tests whether predictor asymmetry ALONE fixes collapse, cleanly separated
+from E2's explicit variance/progress pressure. Since E1 collapsed by step
+21, both run first as ~10M-token probes (`--max-tokens 10000000`); the full
+100M budget goes to whichever holds std_ratio up.

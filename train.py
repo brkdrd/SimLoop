@@ -35,7 +35,7 @@ import torch.nn.functional as F
 
 from simloop.data import TokenBins
 from simloop.losses import (consistency_loss, covariance_loss, diagnostics,
-                            progress_loss, variance_loss)
+                            progress_loss, token_cos, variance_loss)
 from simloop.model import SimLoop, SimLoopConfig
 
 
@@ -83,6 +83,15 @@ def sample_pair_depth(rng, t: TrainConfig):
     return int(rng.choice(ns, p=w / w.sum()))
 
 
+def _consist(model, pa, pb):
+    """Symmetric consistency; routes through the MLP predictor when present
+    (SimSiam form: D(h(p1), sg(z2))/2 + D(h(p2), sg(z1))/2)."""
+    if model.predictor is not None:
+        return (-0.5 * token_cos(model.predictor(pa), pb.detach())
+                - 0.5 * token_cos(model.predictor(pb), pa.detach()))
+    return consistency_loss(pa, pb)
+
+
 def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
     """One siamese forward at pair depth n. Returns (loss, parts, diag)."""
     z0 = model.embed(x)
@@ -91,7 +100,7 @@ def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
                                  collect=collect)
     zb, _ = model.forward_loops(z0, n + 1, grad_checkpoint=t.grad_checkpoint)
     pa, pb = model.post(za), model.post(zb)
-    parts = {"consist": consistency_loss(pa, pb)}
+    parts = {"consist": _consist(model, pa, pb)}
     loss = t.consist_weight * parts["consist"]
     if t.ce_weight > 0:
         logits = model.logits(za)
@@ -132,7 +141,7 @@ def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
             za, _ = model.forward_loops(z0, t.K)
             zb, _ = model.forward_loops(z0, t.K)
             pa = model.post(za)
-            cons.append(consistency_loss(pa, model.post(zb)).item())
+            cons.append(_consist(model, pa, model.post(zb)).item())
             var_l.append(variance_loss(pa).item())
             cov_l.append(covariance_loss(pa).item())
     model.eval()
@@ -167,9 +176,13 @@ def main():
     ap.add_argument("--data-dir", default="data")
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--resume", default=None, help="checkpoint to resume from")
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="override train config max_tokens (short probe runs)")
     args = ap.parse_args()
 
     mcfg, t = load_config(args.config)
+    if args.max_tokens is not None:
+        t.max_tokens = args.max_tokens
     out_dir = args.out_dir or os.path.join(
         "out", os.path.splitext(os.path.basename(args.config))[0])
     os.makedirs(out_dir, exist_ok=True)
@@ -194,12 +207,19 @@ def main():
     print(f"params: {n_params:,} | device: {device} | "
           f"train tokens on disk: {train_bins.total_tokens:,}")
 
-    decay = [p for p in model.parameters() if p.dim() >= 2]
-    no_decay = [p for p in model.parameters() if p.dim() < 2]
-    opt = torch.optim.AdamW(
-        [{"params": decay, "weight_decay": t.weight_decay},
-         {"params": no_decay, "weight_decay": 0.0}],
-        lr=t.lr, betas=(t.beta1, t.beta2), fused=device.type == "cuda")
+    pred_ids = ({id(p) for p in model.predictor.parameters()}
+                if model.predictor is not None else set())
+    body = [p for p in model.parameters() if id(p) not in pred_ids]
+    groups = [{"params": [p for p in body if p.dim() >= 2],
+               "weight_decay": t.weight_decay, "const_lr": False},
+              {"params": [p for p in body if p.dim() < 2],
+               "weight_decay": 0.0, "const_lr": False}]
+    if pred_ids:
+        # SimSiam: predictor tracks a moving target -> constant lr, no decay
+        groups.append({"params": list(model.predictor.parameters()),
+                       "weight_decay": 0.0, "const_lr": True})
+    opt = torch.optim.AdamW(groups, lr=t.lr, betas=(t.beta1, t.beta2),
+                            fused=device.type == "cuda")
 
     tokens_per_step = t.batch_size * t.seq_len * t.grad_accum
     total_steps = t.max_tokens // tokens_per_step
@@ -228,8 +248,9 @@ def main():
 
     while tokens_seen < t.max_tokens:
         lr = lr_at(step)
+        warm = min(1.0, (step + 1) / t.warmup_steps)
         for g in opt.param_groups:
-            g["lr"] = lr
+            g["lr"] = t.lr * warm if g.get("const_lr") else lr
         n = sample_pair_depth(np_rng, t)
         need_diag = step % t.log_every == 0
         opt.zero_grad(set_to_none=True)
