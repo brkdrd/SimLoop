@@ -12,12 +12,36 @@ import json
 import math
 import os
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
 from simloop.data import TokenBins
 from simloop.losses import diagnostics
 from simloop.model import SimLoop, SimLoopConfig
+
+
+def unigram_baseline(data_dir, val_bins, vocab_size, batch_size, seq_len):
+    """CE (nats/token) of a context-free unigram model: frequencies fit on
+    TRAIN (Laplace-smoothed), evaluated on the same val targets the model
+    sees. This is the trivial baseline any real LM must beat — uniform
+    (ln V) is far too weak a reference."""
+    try:
+        train = TokenBins.from_dir(data_dir, "train")
+    except FileNotFoundError:
+        return None
+    counts = np.zeros(vocab_size, dtype=np.int64)
+    for arr in train.arrs:
+        for s in range(0, len(arr), 10_000_000):
+            counts += np.bincount(np.asarray(arr[s:s + 10_000_000], dtype=np.int64),
+                                  minlength=vocab_size)
+    logp = np.log((counts + 1.0) / (counts.sum() + vocab_size))
+    nll, n = 0.0, 0
+    for _, y in val_bins.sequential_batches(batch_size, seq_len):
+        yn = y.numpy()
+        nll -= logp[yn].sum()
+        n += yn.size
+    return nll / max(n, 1)
 
 
 @torch.no_grad()
@@ -79,10 +103,21 @@ def main():
     nll, ntok, diags = sweep(model, bins, args.k_max, args.batch_size,
                              seq_len, device)
 
+    # reference lines
+    uni_ce = unigram_baseline(args.data_dir, bins, mcfg.vocab_size,
+                              args.batch_size, seq_len)
+    unif_ce = math.log(mcfg.vocab_size)
+
     rows = []
     bytes_per_tok = (meta["val_bytes"] / meta["val_tokens"]) if meta else None
     print(f"\nval tokens covered: {ntok:,}"
           + (f" | val bytes/token: {bytes_per_tok:.3f}" if meta else " | no meta.json: bpb unavailable"))
+    fmt = lambda ce: (f"ce={ce:.4f}  ppl={math.exp(min(ce, 20.0)):>9.2f}"
+                      + (f"  bpb={(ce / math.log(2)) / bytes_per_tok:.4f}"
+                         if bytes_per_tok else ""))
+    print(f"reference  uniform (ln V) : {fmt(unif_ce)}")
+    if uni_ce is not None:
+        print(f"reference  unigram (train): {fmt(uni_ce)}   <- the line to beat")
     hdr = f"{'k':>3} {'ce':>8} {'ppl':>10} {'bpb':>7} {'step_cos':>9} {'rel_step':>9} {'std_ratio':>10} {'erank':>7}"
     print(hdr)
     for k in range(args.k_max):
@@ -98,6 +133,7 @@ def main():
     out = args.out or os.path.join(os.path.dirname(args.ckpt) or ".", "eval_results.json")
     with open(out, "w") as f:
         json.dump({"ckpt": args.ckpt, "k_max": args.k_max, "val_tokens": ntok,
+                   "uniform_ce": unif_ce, "unigram_ce": uni_ce,
                    "rows": rows}, f, indent=2)
     print(f"\nsaved {out}")
 
