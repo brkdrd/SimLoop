@@ -181,4 +181,28 @@ with tempfile.TemporaryDirectory() as td:
     assert not data_complete(td), "missing val shard accepted"
 print("[11] data_complete: rejects empty/no-meta/mismatch/no-val, accepts valid  OK")
 
+# 12. loop_ce: maximized (raises loss when states converge), CE=H+KL, kl mode
+from simloop.losses import loop_ce as _loop_ce
+
+t_lce = TrainConfig(K=6, batch_size=4, seq_len=64, consist_weight=1.0,
+                    loop_ce_weight=0.1, grad_checkpoint=False)
+model.train()
+x, y = bins.sample(rng, 4, 64)
+loss, parts, _ = loss_step(model, x, y, t_lce, 3)
+assert {"consist", "loop_ce", "loop_ce_h", "loop_ce_kl"} <= set(parts)
+ce_v, h_v, kl_v = (parts[k].item() for k in ("loop_ce", "loop_ce_h", "loop_ce_kl"))
+assert abs(ce_v - (h_v + kl_v)) < 1e-4, "CE != H + KL"
+# maximization: identical states (KL=0) must give a HIGHER loss than distinct ones
+a = torch.randn(2, 8, 32)
+b = torch.randn(2, 8, 32)
+same, _, kl_same = _loop_ce(a, a)
+diff, _, kl_diff = _loop_ce(a, b)
+assert kl_same.item() < 1e-5 < kl_diff.item(), (kl_same, kl_diff)
+assert (-0.1 * same).item() > (-0.1 * diff).item(), "converged states not penalized"
+kl_only, _, _ = _loop_ce(a, b, mode="kl")
+assert abs(kl_only.item() - kl_diff.item()) < 1e-5, "kl mode != KL component"
+loss.backward()
+print(f"[12] loop_ce: CE={ce_v:.4f} = H={h_v:.4f} + KL={kl_v:.4f}; "
+      f"KL(same)={kl_same.item():.2e} < KL(diff)={kl_diff.item():.3f}; kl mode OK")
+
 print("\nALL SMOKE TESTS PASSED")

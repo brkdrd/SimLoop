@@ -35,7 +35,7 @@ import torch.nn.functional as F
 
 from simloop.data import TokenBins
 from simloop.losses import (consistency_loss, covariance_loss, diagnostics,
-                            progress_loss, token_cos, variance_loss)
+                            loop_ce, progress_loss, token_cos, variance_loss)
 from simloop.model import SimLoop, SimLoopConfig
 
 
@@ -62,6 +62,10 @@ class TrainConfig:
     progress_weight: float = 0.0
     progress_margin: float = 0.5
     progress_alpha: float = 1.0  # per-loop decay of progress weight
+    loop_ce_weight: float = 0.0  # MAXIMIZE cross-entropy between z_n, z_n+1
+    loop_ce_tau: float = 1.0     # softmax temperature over the feature dim
+    loop_ce_alpha: float = 1.0   # per-loop decay: weight *= alpha**n
+    loop_ce_mode: str = "ce"     # "ce" = H(p_n)+KL; "kl" = divergence only
     grad_checkpoint: bool = True
     log_every: int = 20
     eval_every: int = 500
@@ -95,7 +99,7 @@ def _consist(model, pa, pb):
 def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
     """One siamese forward at pair depth n. Returns (loss, parts, diag)."""
     z0 = model.embed(x)
-    collect = need_diag or t.progress_weight > 0
+    collect = need_diag or t.progress_weight > 0 or t.loop_ce_weight > 0
     za, sa = model.forward_loops(z0, n + 1, grad_checkpoint=t.grad_checkpoint,
                                  collect=collect)
     pa = model.post(za)
@@ -120,6 +124,11 @@ def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
     if t.progress_weight > 0:
         parts["progress"] = progress_loss(model.post(sa[-2]), pa, t.progress_margin)
         loss = loss + t.progress_weight * (t.progress_alpha ** n) * parts["progress"]
+    if t.loop_ce_weight > 0:
+        val, h, kl = loop_ce(model.post(sa[-2]), pa, t.loop_ce_tau, t.loop_ce_mode)
+        parts["loop_ce"], parts["loop_ce_h"], parts["loop_ce_kl"] = val, h, kl
+        # subtracted: this term is MAXIMIZED
+        loss = loss - t.loop_ce_weight * (t.loop_ce_alpha ** n) * val
     diag = None
     if need_diag:
         diag = diagnostics(model.post(sa[-2]).detach(), pa.detach())
@@ -134,7 +143,7 @@ def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
     was_training = model.training
     devices = list(range(torch.cuda.device_count())) if device.type == "cuda" else []
     model.train()
-    cons, var_l, cov_l = [], [], []
+    cons, var_l, cov_l, lce = [], [], [], []
     with torch.random.fork_rng(devices=devices):
         torch.manual_seed(seed)
         if devices:
@@ -142,12 +151,15 @@ def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
         for x, _ in val_bins.sequential_batches(t.batch_size, t.seq_len, t.val_batches):
             x = x.to(device)
             z0 = model.embed(x)
-            za, _ = model.forward_loops(z0, t.K)
+            za, sa = model.forward_loops(z0, t.K, collect=t.loop_ce_weight > 0)
             zb, _ = model.forward_loops(z0, t.K)
             pa = model.post(za)
             cons.append(_consist(model, pa, model.post(zb)).item())
             var_l.append(variance_loss(pa).item())
             cov_l.append(covariance_loss(pa).item())
+            if t.loop_ce_weight > 0:
+                lce.append(loop_ce(model.post(sa[-2]), pa, t.loop_ce_tau,
+                                   t.loop_ce_mode)[0].item())
     model.eval()
     nll, ntok = 0.0, 0
     for x, y in val_bins.sequential_batches(t.batch_size, t.seq_len, t.val_batches):
@@ -162,9 +174,12 @@ def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
     v_cons, v_var, v_cov = map(lambda a: float(np.mean(a)), (cons, var_l, cov_l))
     # weighted SSL objective on val; reduces to val_consistency when the
     # fallback weights are zero
-    val_obj = t.consist_weight * v_cons + t.var_weight * v_var + t.cov_weight * v_cov
+    v_lce = float(np.mean(lce)) if lce else 0.0
+    val_obj = (t.consist_weight * v_cons + t.var_weight * v_var
+               + t.cov_weight * v_cov - t.loop_ce_weight * v_lce)
     return {"val_consistency": v_cons, "val_var": v_var, "val_cov": v_cov,
-            "val_obj": val_obj, "val_ce": ce, "val_ppl": math.exp(min(ce, 20.0))}
+            "val_loop_ce": v_lce, "val_obj": val_obj, "val_ce": ce,
+            "val_ppl": math.exp(min(ce, 20.0))}
 
 
 def save_ckpt(path, model, opt, mcfg, tcfg, step, tokens_seen, best_val):
@@ -220,17 +235,26 @@ def main():
           f"var={t.var_weight} cov={t.cov_weight} "
           f"progress={t.progress_weight} (margin={t.progress_margin}, "
           f"alpha={t.progress_alpha})")
+    if t.loop_ce_weight > 0:
+        print(f"  loop_ce:   weight={t.loop_ce_weight} (MAXIMIZED) "
+              f"mode={t.loop_ce_mode} tau={t.loop_ce_tau} "
+              f"alpha={t.loop_ce_alpha}")
     print(f"  predictor: {pred}")
     print(f"  loops:     K={t.K} pairs n in [{t.n_min},{t.K - 1}] "
           f"power={t.pair_power} | budget {t.max_tokens:,} tokens")
-    anti = (t.var_weight > 0 or t.cov_weight > 0 or t.progress_weight > 0
-            or mcfg.predictor_hidden > 0 or t.ce_weight > 0)
-    if not anti:
-        print("  !! WARNING: no anti-collapse mechanism active (no predictor, "
-              "no var/cov, no progress, no CE).")
-        print("  !! This is the E1 configuration, which collapsed by step ~21. "
-              "Did you mean configs/phase1b_vicreg.json or "
-              "configs/phase1c_mlp_predictor.json?")
+    # Batch collapse (all tokens -> one direction, E1's step-21 failure) is
+    # only guarded by cross-TOKEN terms. loop_ce and progress are per-token
+    # across depth, so they do not count here.
+    batch_guard = (t.var_weight > 0 or t.cov_weight > 0
+                   or mcfg.predictor_hidden > 0 or t.ce_weight > 0)
+    depth_guard = t.progress_weight > 0 or t.loop_ce_weight > 0
+    print(f"  guards:    batch-collapse={'yes' if batch_guard else 'NO'} "
+          f"| depth/idempotence={'yes' if depth_guard else 'NO'}")
+    if not batch_guard:
+        print("  !! WARNING: nothing guards BATCH collapse (all tokens -> one "
+              "direction), which is how E1 failed by step ~21.")
+        print("  !! loop_ce/progress are per-token across depth and do not "
+              "prevent it. Set var_weight/cov_weight if std_ratio falls.")
     print("=" * (len(name) + 20), flush=True)
 
     pred_ids = ({id(p) for p in model.predictor.parameters()}

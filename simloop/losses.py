@@ -56,6 +56,27 @@ def progress_loss(z_prev, z_next, margin=0.5):
     return F.relu(margin - step).mean()
 
 
+def loop_ce(z_prev, z_next, tau=1.0, mode="ce"):
+    """Cross-entropy between consecutive loop states, treated as
+    distributions over the feature dimension (softmax at temperature tau).
+
+    Returns (value, H, KL) where value is CE = H(p_n) + KL(p_n || p_{n+1})
+    for mode="ce", or the KL alone for mode="kl". The caller MAXIMIZES this
+    (subtracts it from the loss): consecutive states should stay distinct,
+    which is anti-idempotent by construction — unlike a displacement hinge,
+    a pure rotation does not satisfy it for free.
+
+    Note CE is dominated by H(p_n) when states are near-uniform across
+    dimensions (~5.45 of 5.5 at init, d=384), so H and KL are returned
+    separately for logging; mode="kl" isolates the divergence.
+    """
+    p = F.softmax(z_prev.float() / tau, dim=-1)
+    logq = F.log_softmax(z_next.float() / tau, dim=-1)
+    ce = -(p * logq).sum(-1).mean()
+    h = -(p * p.clamp_min(1e-12).log()).sum(-1).mean()
+    return (ce if mode == "ce" else ce - h), h.detach(), (ce - h).detach()
+
+
 @torch.no_grad()
 def diagnostics(z_prev, z_next, max_rows=4096):
     """Collapse / progress detectors on post-norm states at depths n, n+1.

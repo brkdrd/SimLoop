@@ -207,3 +207,63 @@ and no evidence about whether loop saturation even occurs at this scale.
 Next: `configs/base_ce.json` (consist 0, ce 1, anytime-CE at the sampled
 depth, everything else identical) to establish the ppl-vs-K curve that
 every later claim must be measured against.
+
+---
+
+## E4: `phase1d_loopce` — consistency + maximized loop cross-entropy
+
+**Status: configured, not yet run.** Replaces E2's three fallback terms with
+a single anti-idempotence term of the user's design.
+
+### Loss
+
+`L = consist - loop_ce_weight * alpha**n * CE(softmax(z_n/tau), softmax(z_{n+1}/tau))`
+
+with `var = cov = progress = 0`, `ce = 0`. CE is taken over the FEATURE
+dimension (d=384) of post-RMSNorm states and **maximized**: consecutive loop
+states must stay distinct. Weight 0.1, tau 1.0, alpha 1.0 (constant),
+mode "ce". (E1/E2 term code is retained, weighted 0, so both remain
+reproducible.)
+
+### Why this is a better anti-idempotence term than E2's progress hinge
+
+The progress hinge measured displacement `||z_{n+1}-z_n||`, which a pure
+rotation satisfies for free — E2's k-sweep showed exactly that (rel_step
+0.022 at k=24 while the k=16->24 CE gain was 0.001 nats). A distributional
+divergence cannot be satisfied by an isometry in the same trivial way:
+rotating the state changes which coordinates carry mass, so softmax(z_n)
+and softmax(z_{n+1}) genuinely differ.
+
+### Measured scale at init (d=384, log d = 5.9506)
+
+| k | CE | H(p_n) | KL | cos(z_n, z_n+1) |
+|---|---|---|---|---|
+| 1 | 6.2845 | 5.4551 | 0.8294 | 0.171 |
+| 2 | 5.7908 | 5.4428 | 0.3479 | 0.652 |
+| 4 | 5.4862 | 5.4476 | 0.0387 | 0.963 |
+| 6 | 5.4593 | 5.4475 | 0.0119 | 0.989 |
+
+**CE = H(p_n) + KL(p_n||p_{n+1}), and H dominates** (5.45 of 5.5). So ~98%
+of the term is the entropy of the current state — pushing each token's
+features toward uniform across dimensions — and only 2-15% is the
+depth-divergence actually intended. H and KL are logged separately;
+`loop_ce_mode: "kl"` isolates the divergence if H proves to be doing the
+work. Weight 0.1 makes the term's magnitude (~0.55) comparable to
+consistency (~0.9) at init.
+
+### Preregistered predictions
+
+1. **Batch collapse is unguarded and may recur.** E1's failure was all
+   tokens mapping to one direction; only cross-TOKEN terms (var/cov, a
+   predictor, or CE) prevent it. loop_ce is per-token across depth: a
+   collapsed state that merely rotates between depths satisfies consistency
+   AND loop_ce simultaneously. E2's own analysis showed var+cov, not the
+   depth term, were what stopped E1. So the base rate favors collapse; the
+   training banner now prints `batch-collapse=NO` for this config.
+2. **If it does NOT collapse**, the entropy component of CE is the likely
+   reason — maximizing H(p_n) spreads each state's mass across dimensions,
+   which is a per-token echo of the variance term. That would be a genuinely
+   interesting finding and is distinguishable in the logs: watch whether
+   `loop_ce_h` rises while `std_ratio` holds.
+3. **Idempotence should be defeated** regardless of 1-2: `loop_ce_kl` going
+   to ~0 is the signature of a fixed point, and the term directly opposes it.
