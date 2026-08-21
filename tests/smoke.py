@@ -205,4 +205,34 @@ loss.backward()
 print(f"[12] loop_ce: CE={ce_v:.4f} = H={h_v:.4f} + KL={kl_v:.4f}; "
       f"KL(same)={kl_same.item():.2e} < KL(diff)={kl_diff.item():.3f}; kl mode OK")
 
+# 13. depth schedule: endpoints, monotonicity, scale-freeness, wiring
+from train import depth_weights
+
+t_sched = TrainConfig(K=6, batch_size=4, seq_len=64, consist_weight=1.0,
+                      loop_ce_weight=0.2, depth_schedule="power",
+                      depth_schedule_power=1.0, grad_checkpoint=False)
+r1, c1 = depth_weights(1, t_sched)
+assert (r1, c1) == (1.0, 0.0), "n=1 must be pure repulsion"
+prev_r = 1.0
+for n in range(2, 200):
+    r, c = depth_weights(n, t_sched)
+    assert 0.0 <= r < prev_r and abs(r + c - 1.0) < 1e-12, (n, r, c)
+    prev_r = r
+assert depth_weights(1_000_000, t_sched)[0] < 1e-5, "repulsion must -> 0"
+# scale-free: ratio independent of n (an exponential would fail this)
+ratios = [depth_weights(2 * n, t_sched)[0] / depth_weights(n, t_sched)[0]
+          for n in (1, 4, 16, 64, 256)]
+assert max(ratios) - min(ratios) < 1e-12, ratios
+assert depth_weights(3, TrainConfig())[0] == 1.0, "schedule must default off"
+# wiring: at n=1 consistency is switched off entirely (no second branch)
+model.train()
+x, y = bins.sample(rng, 4, 64)
+_, p1, _ = loss_step(model, x, y, t_sched, 1)
+_, p4, _ = loss_step(model, x, y, t_sched, 4)
+assert "consist" not in p1 and "loop_ce" in p1, p1
+assert "consist" in p4 and "loop_ce" in p4, p4
+print(f"[13] depth schedule: n=1 rep/cons={r1:.2f}/{c1:.2f}, "
+      f"n=16 {depth_weights(16, t_sched)[0]:.4f}/{depth_weights(16, t_sched)[1]:.4f}, "
+      f"scale-free ratio={ratios[0]:.3f}, n=1 skips consistency  OK")
+
 print("\nALL SMOKE TESTS PASSED")

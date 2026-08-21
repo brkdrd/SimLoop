@@ -267,3 +267,61 @@ consistency (~0.9) at init.
    `loop_ce_h` rises while `std_ratio` holds.
 3. **Idempotence should be defeated** regardless of 1-2: `loop_ce_kl` going
    to ~0 is the signature of a fixed point, and the term directly opposes it.
+
+---
+
+## E5: `phase1e_sched` — depth-scheduled repulsion vs consistency
+
+**Status: configured, not yet run.**
+
+### Loss
+
+```
+L(n) = w_cons(n) * consist  -  w_rep(n) * loop_ce_weight * CE(z_n, z_{n+1})
+w_rep(n)  = n**-p          w_cons(n) = 1 - n**-p          (p = 1.0)
+```
+
+`loop_ce_weight` 0.2; var/cov/progress/ce all 0. Shallow loops are trained
+almost purely to keep consecutive states DISTINCT (preserve detail);
+deep loops almost purely to make the two dropout branches AGREE (abstract).
+
+| n | w_rep | w_cons | 1 | 2 | 4 | 8 | 16 | 64 | 1024 |
+|---|---|---|---|---|---|---|---|---|---|
+| w_rep  | | | 1.000 | 0.500 | 0.250 | 0.125 | 0.0625 | 0.0156 | 0.0010 |
+| w_cons | | | 0.000 | 0.500 | 0.750 | 0.875 | 0.9375 | 0.9844 | 0.9990 |
+
+### Why a power law rather than an exponential
+
+The requirement was a nonlinear schedule that remains meaningful for an
+unbounded number of loops. A power law is the only form that is genuinely
+scale-free: `w(2n)/w(n) = 2**-p` is independent of n, so the schedule has
+no characteristic depth. An exponential `a**n` has a characteristic scale
+~`1/ln(1/a)` and zeroes the repulsion after a fixed handful of loops no
+matter how many are run — it cannot "scale to infinite steps" in the
+intended sense. Verified in tests: the halving ratio is constant to 1e-12
+across n = 1, 4, 16, 64, 256.
+
+### Design intent (user's)
+
+Depth is a coarsening process: early loops keep detail, later loops merge
+detail into abstraction, and at sufficient depth representations collapse
+by design. Prediction then reads out at whatever depth carries the right
+granularity, via early exit. Collapse at depth is not a failure mode here
+but the intended terminal state.
+
+### Preregistered predictions
+
+1. **Deep collapse is guaranteed, not risked.** As n grows the objective
+   converges to pure consistency, which is exactly E1 — and E1 collapsed in
+   ~20 steps with nothing opposing it. The eval k-sweep already reports
+   std_ratio per k, so the *collapse depth* is directly measurable: expect
+   std_ratio to hold at small k and fall beyond some k*.
+2. **The k* that matters.** The design succeeds if val CE has its minimum at
+   some intermediate k* with std_ratio still healthy there, i.e. useful
+   compute happens before the collapse front. It fails if CE is minimized at
+   k=1-2, which would mean the loop never earns its depth.
+3. **Tension with the task's headline ask.** The task requests lowest val
+   ppl *via a large number of loops*. If k* is small (3-8), this design
+   wins on representation quality per loop but saturates early on the stated
+   metric. Which claim is being optimized should be settled before the full
+   100M-token run.

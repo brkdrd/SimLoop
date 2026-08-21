@@ -66,6 +66,10 @@ class TrainConfig:
     loop_ce_tau: float = 1.0     # softmax temperature over the feature dim
     loop_ce_alpha: float = 1.0   # per-loop decay: weight *= alpha**n
     loop_ce_mode: str = "ce"     # "ce" = H(p_n)+KL; "kl" = divergence only
+    # Depth schedule: trades repulsion (loop_ce) for consistency as depth
+    # grows. "power" gives w_rep(n) = n**-p, w_cons(n) = 1 - n**-p.
+    depth_schedule: str = "none"   # "none" | "power"
+    depth_schedule_power: float = 1.0
     grad_checkpoint: bool = True
     log_every: int = 20
     eval_every: int = 500
@@ -87,6 +91,23 @@ def sample_pair_depth(rng, t: TrainConfig):
     return int(rng.choice(ns, p=w / w.sum()))
 
 
+def depth_weights(n, t):
+    """(w_repulsion, w_consistency) at pair depth n.
+
+    Power law is the only form that is genuinely scale-free: the relative
+    decay w(2n)/w(n) = 2**-p is independent of n, so the schedule has no
+    characteristic depth and remains meaningful for arbitrarily many loops.
+    An exponential a**n dies at a fixed scale ~1/ln(1/a) and would zero the
+    repulsion past a handful of loops regardless of how many are run.
+    """
+    if t.depth_schedule == "none":
+        return 1.0, 1.0
+    if t.depth_schedule == "power":
+        w_rep = float(n) ** (-t.depth_schedule_power)
+        return w_rep, 1.0 - w_rep
+    raise ValueError(f"unknown depth_schedule: {t.depth_schedule}")
+
+
 def _consist(model, pa, pb):
     """Symmetric consistency; routes through the MLP predictor when present
     (SimSiam form: D(h(p1), sg(z2))/2 + D(h(p2), sg(z1))/2)."""
@@ -105,11 +126,13 @@ def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
     pa = model.post(za)
     parts = {}
     loss = torch.zeros((), device=x.device, dtype=torch.float32)
-    if t.consist_weight > 0:
+    w_rep, w_cons = depth_weights(n, t)
+    eff_consist = t.consist_weight * w_cons
+    if eff_consist > 1e-8:
         # second dropout branch only exists to serve the consistency term
         zb, _ = model.forward_loops(z0, n + 1, grad_checkpoint=t.grad_checkpoint)
         parts["consist"] = _consist(model, pa, model.post(zb))
-        loss = loss + t.consist_weight * parts["consist"]
+        loss = loss + eff_consist * parts["consist"]
     if t.ce_weight > 0:
         logits = model.logits(za)
         parts["ce"] = F.cross_entropy(logits.reshape(-1, logits.shape[-1]),
@@ -128,7 +151,7 @@ def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
         val, h, kl = loop_ce(model.post(sa[-2]), pa, t.loop_ce_tau, t.loop_ce_mode)
         parts["loop_ce"], parts["loop_ce_h"], parts["loop_ce_kl"] = val, h, kl
         # subtracted: this term is MAXIMIZED
-        loss = loss - t.loop_ce_weight * (t.loop_ce_alpha ** n) * val
+        loss = loss - (t.loop_ce_weight * w_rep * (t.loop_ce_alpha ** n)) * val
     diag = None
     if need_diag:
         diag = diagnostics(model.post(sa[-2]).detach(), pa.detach())
@@ -239,6 +262,12 @@ def main():
         print(f"  loop_ce:   weight={t.loop_ce_weight} (MAXIMIZED) "
               f"mode={t.loop_ce_mode} tau={t.loop_ce_tau} "
               f"alpha={t.loop_ce_alpha}")
+    if t.depth_schedule != "none":
+        ex = " | ".join(f"n={k}: rep={depth_weights(k, t)[0]:.3f} "
+                        f"cons={depth_weights(k, t)[1]:.3f}"
+                        for k in (1, 2, 4, 8, 16))
+        print(f"  schedule:  {t.depth_schedule} p={t.depth_schedule_power}")
+        print(f"             {ex}")
     print(f"  predictor: {pred}")
     print(f"  loops:     K={t.K} pairs n in [{t.n_min},{t.K - 1}] "
           f"power={t.pair_power} | budget {t.max_tokens:,} tokens")
