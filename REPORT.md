@@ -162,6 +162,43 @@ norm drift, unlike E1's 19.6->27.
    metrics are satisfied; the k-sweep and probe show no content. This is
    what that solution looks like.
 
+### Which term actually prevented collapse
+
+Weighted contributions from the log (consist x1, var x25, cov x1, prog x1):
+
+| step | consist | 25*var | cov | prog | dominant |
+|---|---|---|---|---|---|
+| 1   | -0.894 | 2.603 | 22.554 | 0.0065 | cov (87%) |
+| 21  | -0.906 | 5.879 | 6.827  | 0.0071 | cov (50%) |
+| 101 | -0.494 | 0.535 | 1.040  | 2e-5   | cov (50%) |
+| 221 | -0.325 | 0.007 | 0.082  | 2e-6   | consist (79%) |
+| 601 | -0.849 | 0.000 | 0.050  | 0.0024 | consist (94%) |
+
+1. **Covariance + variance did the work.** At step 21 — the step where E1
+   was already at std_ratio 0.19 — var+cov contributed 12.7 against
+   consistency's 0.91, a 14x gradient advantage. Collapse became the
+   expensive option.
+2. **Consistency was traded away, then re-earned.** It degraded -0.894 ->
+   -0.325 (step 221) while the model escaped the collapsed region, then
+   recovered to -0.849 once var/cov were satisfied. The end state is
+   consistency re-optimized inside a region the regularizers fenced off,
+   not consistency plus regularizers.
+3. **The progress hinge was a no-op.** Its weighted contribution never
+   exceeded 0.0024 against a total loss magnitude of ~0.8 (<0.3%). It never
+   had to fire, so it is UNVALIDATED — we have no evidence it defeats
+   saturation.
+4. **As designed, it probably cannot.** It measures displacement
+   `||z_{n+1} - z_n||`, not information gain. A pure rotation satisfies any
+   margin while adding nothing, and the k-sweep shows exactly that: at k=24
+   rel_step is still 0.022 (moving) while the k=16->24 CE gain is 0.001
+   nats (contributing nothing). Motion without progress; the guard passes
+   while the failure it targets occurs anyway.
+
+**Design correction:** an anti-idempotence term must be defined on
+information gain, not displacement — e.g. requiring CE at depth n+1 to
+improve on CE at depth n. That is only definable once the CE anchor is on,
+which is a second, independent reason the next run must be the baseline.
+
 ### Decision
 
 The missing piece is not another SSL variant — it is a **baseline**. There
