@@ -255,4 +255,39 @@ assert torch.isfinite(v_log), "logkl must stay finite at KL -> 0"
 print(f"[14] logkl: KL {kls[0]:.2e}->{kls[-1]:.2e} gives contribution "
       f"{contribs[0]:.3f}->{contribs[-1]:.3f}; finite at KL=0  OK")
 
+# 15. all-steps loss: covers every n, means the parts, matches single-step
+from train import loss_step_all
+
+mp2 = SimLoopConfig(vocab_size=512, d_model=64, n_layers=2, n_heads=2,
+                    n_kv_heads=1, head_dim=32, d_mlp=128, max_seq_len=64,
+                    dropout=0.0)                      # deterministic for equivalence
+m_all = SimLoop(mp2).train()
+t_all = TrainConfig(K=8, n_min=1, all_steps=True, batch_size=4, seq_len=64,
+                    consist_weight=1.0, loop_ce_weight=0.15,
+                    loop_ce_mode="logkl", var_weight=25.0, cov_weight=1.0,
+                    depth_schedule="hill", depth_schedule_power=2.0,
+                    depth_schedule_n0=6.0, grad_checkpoint=False)
+x, y = bins.sample(rng, 4, 64)
+loss_a, parts_a, diag_a = loss_step_all(m_all, x, y, t_all, need_diag=True)
+assert torch.isfinite(loss_a)
+prof = diag_a["profile"]
+assert prof["n"] == list(range(1, 8)), prof["n"]
+assert len(prof["std_ratio"]) == len(prof["w_rep"]) == 7
+assert prof["w_rep"][0] > 0.5 > prof["w_rep"][-1], "schedule not applied per step"
+loss_a.backward()
+gn = torch.nn.utils.clip_grad_norm_(m_all.parameters(), 1e9)
+assert torch.isfinite(gn) and gn > 0
+
+# equivalence: restricted to a single n, all-steps == the single-step path
+m_all.zero_grad(set_to_none=True)
+t_one = TrainConfig(**{**t_all.__dict__, "n_min": 6})       # only n=6..7
+t_single = TrainConfig(**{**t_all.__dict__, "all_steps": False})
+l_all, _, _ = loss_step_all(m_all, x, y, TrainConfig(**{**t_all.__dict__,
+                                                       "n_min": 7, "K": 8}))
+l_one, _, _ = loss_step(m_all, x, y, t_single, 7)
+assert abs(l_all.item() - l_one.item()) < 1e-4, (l_all.item(), l_one.item())
+print(f"[15] all-steps: n={prof['n'][0]}..{prof['n'][-1]}, w_rep "
+      f"{prof['w_rep'][0]:.2f}->{prof['w_rep'][-1]:.2f}, single-n equivalence "
+      f"{l_all.item():.6f}=={l_one.item():.6f}  OK")
+
 print("\nALL SMOKE TESTS PASSED")

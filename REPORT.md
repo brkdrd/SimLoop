@@ -454,3 +454,63 @@ at deep k? The measurements that answer it already exist: `loop_ce_kl` per
 step (idempotence defeated or not), std_ratio per k in the eval sweep
 (where the collapse front sits), and the probe's within/across category gap
 per k (whether the coarsening is semantic).
+
+---
+
+## E7: `phase2_allsteps` — full-trajectory gradients, crossover-controlled schedule
+
+**Status: configured, not yet run.** Supersedes E6. Two changes from E5/E6,
+both requested by the user.
+
+### 1. Loss at every step, not one sampled step
+
+Previously one pair depth n was sampled per optimizer step and only that
+pair produced gradient — 1 of 14 available terms per batch. Now both dropout
+branches run once for K=15 steps and **every** pair (n, n+1) for
+n in [1, 14] contributes; the 14 per-step losses are averaged and a single
+backward is taken. Averaging the losses and differentiating once is exactly
+the mean of the per-step gradients (differentiation is linear), at a
+fraction of the cost of 14 separate backward passes.
+
+Verified: restricting the all-steps path to a single n reproduces the
+single-step path's loss exactly (22.758501 == 22.758501, dropout off).
+
+Cost: one forward per branch either way, but the backward now spans the
+whole trajectory. Activation memory at B=16, T=512, K=15 is ~384 MiB of
+states in bf16 plus checkpoint buffers, so `batch_size` moves 32 -> 16 with
+`grad_accum` 1 -> 2: **16,384 tokens/step, unchanged from every earlier
+run**, so token accounting stays comparable.
+
+### 2. Hill schedule with an explicit crossover
+
+The power law `n**-p` crosses 0.5 at n=2 regardless of p, so it could not
+express "CE dominates for the first 5 steps". Replaced by
+
+```
+w_rep(n) = 1 / (1 + (n/n0)**p)        n0 = 6.0,  p = 2.0
+```
+
+which puts the crossover exactly at n0 and lets p control the decay
+independently.
+
+| n | 1 | 2 | 3 | 4 | 5 | **6** | 7 | 8 | 14 | 128 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| w_rep | .973 | .900 | .800 | .692 | .590 | **.500** | .424 | .360 | .155 | .002 |
+
+CE dominates for n = 1..5 and consistency from n = 6 on, as specified. The
+tail is still power-law: w(2n)/w(n) -> 2**-p = 0.25 (measured 0.25164 at
+n=64, 0.25001 at n=1024), so the schedule remains scale-free for large n
+and does not acquire a characteristic depth.
+
+### Also new: per-step profile logging
+
+Each logged step now carries a `profile` object with per-n arrays of
+`w_rep`, `consist_cos`, `loop_ce_kl` and `std_ratio`. The depth structure
+the schedule is supposed to create is therefore visible during training,
+not only in the post-hoc eval sweep.
+
+### Configuration
+
+Guards read `batch-collapse=yes | depth/idempotence=yes` — var=25, cov=1
+retained from E6 on the E1/E4/E5 evidence that nothing else prevents batch
+collapse. `ce_weight` still 0.

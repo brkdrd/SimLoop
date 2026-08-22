@@ -69,8 +69,10 @@ class TrainConfig:
     loop_ce_cap: float = 0.0     # >0: saturate the maximized term at this value
     # Depth schedule: trades repulsion (loop_ce) for consistency as depth
     # grows. "power" gives w_rep(n) = n**-p, w_cons(n) = 1 - n**-p.
-    depth_schedule: str = "none"   # "none" | "power"
+    depth_schedule: str = "none"   # "none" | "power" | "hill"
     depth_schedule_power: float = 1.0
+    depth_schedule_n0: float = 6.0  # "hill": step where rep/cons cross at 0.5
+    all_steps: bool = False         # loss at EVERY step, one averaged backward
     grad_checkpoint: bool = True
     log_every: int = 20
     eval_every: int = 500
@@ -106,6 +108,14 @@ def depth_weights(n, t):
     if t.depth_schedule == "power":
         w_rep = float(n) ** (-t.depth_schedule_power)
         return w_rep, 1.0 - w_rep
+    if t.depth_schedule == "hill":
+        # w_rep(n) = 1 / (1 + (n/n0)**p): crossover (w_rep = 0.5) sits
+        # exactly at n0, decoupled from p which sets how fast it falls
+        # after. Asymptotically w_rep ~ (n0/n)**p, so the tail is still a
+        # power law and the schedule stays scale-free for large n.
+        w_rep = 1.0 / (1.0 + (float(n) / t.depth_schedule_n0)
+                       ** t.depth_schedule_power)
+        return w_rep, 1.0 - w_rep
     raise ValueError(f"unknown depth_schedule: {t.depth_schedule}")
 
 
@@ -116,6 +126,84 @@ def _consist(model, pa, pb):
         return (-0.5 * token_cos(model.predictor(pa), pb.detach())
                 - 0.5 * token_cos(model.predictor(pb), pa.detach()))
     return consistency_loss(pa, pb)
+
+
+def loss_step_all(model, x, y, t: TrainConfig, need_diag=False):
+    """Loss evaluated at EVERY loop step, averaged into one backward pass.
+
+    Both dropout branches are run once for K steps; the pair (n, n+1) then
+    contributes for every n in [n_min, K-1]. Averaging the per-step losses
+    and calling backward once is exactly the mean of the per-step gradients
+    (gradients are linear in the loss), at a fraction of the cost of K
+    separate backward passes.
+    """
+    z0 = model.embed(x)
+    za, sa = model.forward_loops(z0, t.K, grad_checkpoint=t.grad_checkpoint,
+                                 collect=True)
+    pa = [model.post(s) for s in sa]                      # index 0..K
+    pb = None
+    if t.consist_weight > 0:
+        _, sb = model.forward_loops(z0, t.K, grad_checkpoint=t.grad_checkpoint,
+                                    collect=True)
+        pb = [model.post(s) for s in sb]
+
+    ns = list(range(t.n_min, t.K))
+    acc, total = {}, torch.zeros((), device=x.device, dtype=torch.float32)
+    prof = {"n": ns, "consist_cos": [], "loop_ce_kl": [], "w_rep": []}
+
+    def add(key, value, weight):
+        acc[key] = acc.get(key, 0.0) + value.detach()
+        return weight * value
+
+    for n in ns:
+        w_rep, w_cons = depth_weights(n, t)
+        step_loss = torch.zeros((), device=x.device, dtype=torch.float32)
+        if t.consist_weight > 0 and t.consist_weight * w_cons > 1e-8:
+            c = _consist(model, pa[n + 1], pb[n + 1])
+            step_loss = step_loss + add("consist", c, t.consist_weight * w_cons)
+            prof["consist_cos"].append(round(-c.item(), 5))
+        else:
+            prof["consist_cos"].append(None)
+        if t.loop_ce_weight > 0:
+            val, h, kl = loop_ce(pa[n], pa[n + 1], t.loop_ce_tau,
+                                 t.loop_ce_mode, t.loop_ce_cap)
+            acc["loop_ce"] = acc.get("loop_ce", 0.0) + val.detach()
+            acc["loop_ce_h"] = acc.get("loop_ce_h", 0.0) + h
+            acc["loop_ce_kl"] = acc.get("loop_ce_kl", 0.0) + kl
+            step_loss = step_loss - (t.loop_ce_weight * w_rep
+                                     * (t.loop_ce_alpha ** n)) * val
+            prof["loop_ce_kl"].append(float(f"{kl.item():.3e}"))
+        else:
+            prof["loop_ce_kl"].append(None)
+        if t.var_weight > 0:
+            step_loss = step_loss + add("var", variance_loss(pa[n + 1]),
+                                        t.var_weight)
+        if t.cov_weight > 0:
+            step_loss = step_loss + add("cov", covariance_loss(pa[n + 1]),
+                                        t.cov_weight)
+        if t.progress_weight > 0:
+            step_loss = step_loss + add(
+                "progress", progress_loss(pa[n], pa[n + 1], t.progress_margin),
+                t.progress_weight * (t.progress_alpha ** n))
+        if t.ce_weight > 0:
+            logits = model.logits(sa[n + 1])
+            step_loss = step_loss + add(
+                "ce", F.cross_entropy(logits.reshape(-1, logits.shape[-1]),
+                                      y.reshape(-1)), t.ce_weight)
+        prof["w_rep"].append(round(w_rep, 4))
+        total = total + step_loss
+
+    total = total / len(ns)
+    parts = {k: v / len(ns) for k, v in acc.items()}
+    diag = None
+    if need_diag:
+        diag = diagnostics(pa[-2].detach(), pa[-1].detach())
+        with torch.no_grad():
+            prof["std_ratio"] = [round(diagnostics(pa[n].detach(),
+                                                   pa[n + 1].detach())["std_ratio"], 5)
+                                 for n in ns]
+        diag["profile"] = prof
+    return total, parts, diag
 
 
 def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
@@ -268,14 +356,22 @@ def main():
             print("  !! WARNING: loop_ce mode='ce' drove E4 to a constant-vector "
                   "collapse (H -> ln d while KL -> 0). Prefer mode='kl'.")
     if t.depth_schedule != "none":
-        ex = " | ".join(f"n={k}: rep={depth_weights(k, t)[0]:.3f} "
-                        f"cons={depth_weights(k, t)[1]:.3f}"
-                        for k in (1, 2, 4, 8, 16))
-        print(f"  schedule:  {t.depth_schedule} p={t.depth_schedule_power}")
-        print(f"             {ex}")
+        print(f"  schedule:  {t.depth_schedule} p={t.depth_schedule_power}"
+              + (f" n0={t.depth_schedule_n0}" if t.depth_schedule == "hill" else ""))
+        print("             " + "  ".join(f"n{k}:{depth_weights(k, t)[0]:.2f}"
+                                          for k in range(1, min(t.K, 13))))
+        cross = next((k for k in range(1, 1000)
+                      if depth_weights(k, t)[0] < 0.5), None)
+        print(f"             repulsion dominates for n < {cross} "
+              f"(crossover at n={cross})")
     print(f"  predictor: {pred}")
-    print(f"  loops:     K={t.K} pairs n in [{t.n_min},{t.K - 1}] "
-          f"power={t.pair_power} | budget {t.max_tokens:,} tokens")
+    if t.all_steps:
+        print(f"  loops:     K={t.K} | loss at EVERY step n in "
+              f"[{t.n_min},{t.K - 1}] ({t.K - t.n_min} terms), gradients "
+              f"averaged | budget {t.max_tokens:,} tokens")
+    else:
+        print(f"  loops:     K={t.K} pairs n in [{t.n_min},{t.K - 1}] "
+              f"power={t.pair_power} | budget {t.max_tokens:,} tokens")
     # Batch collapse (all tokens -> one direction, E1's step-21 failure) is
     # only guarded by cross-TOKEN terms. loop_ce and progress are per-token
     # across depth, so they do not count here.
@@ -335,7 +431,7 @@ def main():
         warm = min(1.0, (step + 1) / t.warmup_steps)
         for g in opt.param_groups:
             g["lr"] = t.lr * warm if g.get("const_lr") else lr
-        n = sample_pair_depth(np_rng, t)
+        n = None if t.all_steps else sample_pair_depth(np_rng, t)
         need_diag = step % t.log_every == 0
         opt.zero_grad(set_to_none=True)
         parts_acc, diag = {}, None
@@ -343,8 +439,12 @@ def main():
             x, y = train_bins.sample(np_rng, t.batch_size, t.seq_len)
             x, y = x.to(device), y.to(device)
             with autocast:
-                loss, parts, d = loss_step(model, x, y, t, n,
-                                           need_diag=need_diag and micro == 0)
+                if t.all_steps:
+                    loss, parts, d = loss_step_all(
+                        model, x, y, t, need_diag=need_diag and micro == 0)
+                else:
+                    loss, parts, d = loss_step(model, x, y, t, n,
+                                               need_diag=need_diag and micro == 0)
             (loss / t.grad_accum).backward()
             diag = d or diag
             for k, v in parts.items():
@@ -360,19 +460,24 @@ def main():
             # = collapse, lower = genuine augmentation-induced disagreement.
             if "consist" in parts_acc:
                 parts_acc["consist_cos"] = -parts_acc["consist"]
-            w_rep_l, w_cons_l = depth_weights(n, t)
-            parts_acc["w_rep"], parts_acc["w_cons"] = w_rep_l, w_cons_l
-            # what each term ACTUALLY contributes to the loss, post-weighting
-            if "consist" in parts_acc:
-                parts_acc["c_consist"] = (t.consist_weight * w_cons_l
-                                          * parts_acc["consist"])
-            if "loop_ce" in parts_acc:
-                parts_acc["c_loop_ce"] = -(t.loop_ce_weight * w_rep_l
-                                           * (t.loop_ce_alpha ** n)
-                                           * parts_acc["loop_ce"])
-            rec = {"step": step, "tokens": tokens_seen, "lr": lr, "pair_n": n,
+            if not t.all_steps:
+                w_rep_l, w_cons_l = depth_weights(n, t)
+                parts_acc["w_rep"], parts_acc["w_cons"] = w_rep_l, w_cons_l
+                # what each term ACTUALLY contributes, post-weighting
+                if "consist" in parts_acc:
+                    parts_acc["c_consist"] = (t.consist_weight * w_cons_l
+                                              * parts_acc["consist"])
+                if "loop_ce" in parts_acc:
+                    parts_acc["c_loop_ce"] = -(t.loop_ce_weight * w_rep_l
+                                               * (t.loop_ce_alpha ** n)
+                                               * parts_acc["loop_ce"])
+            profile = (diag or {}).pop("profile", None)
+            rec = {"step": step, "tokens": tokens_seen, "lr": lr,
+                   "pair_n": "all" if t.all_steps else n,
                    "elapsed_s": round(time.time() - t0, 1), **parts_acc,
                    **{f"diag_{k}": v for k, v in (diag or {}).items()}}
+            if profile:
+                rec["profile"] = profile
             print(json.dumps(rec))
             log_f.write(json.dumps(rec) + "\n")
             log_f.flush()
