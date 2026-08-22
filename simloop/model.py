@@ -10,7 +10,7 @@ Loop states are exposed via forward_loops(..., collect=True) so a future
 early-exit head can read intermediate states.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn as nn
@@ -30,6 +30,15 @@ class SimLoopConfig:
     max_seq_len: int = 512
     rope_theta: float = 10000.0
     dropout: float = 0.1    # the augmentation for the siamese objective
+    # Where the augmentation noise enters:
+    #   "input" - dropout applied ONCE to the embedding, per branch; the
+    #             loop itself is deterministic. Branch divergence is then a
+    #             fixed input perturbation, so consistency across depth
+    #             measures whether the loop CONTRACTS it.
+    #   "loop"  - standard transformer dropout inside every layer, resampled
+    #             at every loop application. Divergence accumulates with
+    #             depth and contraction cannot be measured.
+    aug_mode: str = "loop"
     norm_eps: float = 1e-6
     predictor_hidden: int = 0  # >0: SimSiam-style MLP predictor (train-only)
 
@@ -137,7 +146,10 @@ class SimLoop(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
-        self.layers = nn.ModuleList(Layer(cfg) for _ in range(cfg.n_layers))
+        # input mode: noise lives at the embedding, the loop is deterministic
+        loop_cfg = replace(cfg, dropout=0.0) if cfg.aug_mode == "input" else cfg
+        self.in_drop = nn.Dropout(cfg.dropout if cfg.aug_mode == "input" else 0.0)
+        self.layers = nn.ModuleList(Layer(loop_cfg) for _ in range(cfg.n_layers))
         self.norm_out = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.predictor = (PredictorMLP(cfg.d_model, cfg.predictor_hidden)
                           if cfg.predictor_hidden > 0 else None)
@@ -150,6 +162,12 @@ class SimLoop(nn.Module):
     def _init(m):
         if isinstance(m, (nn.Linear, nn.Embedding)):
             nn.init.normal_(m.weight, std=0.02)
+
+    def embed_aug(self, x):
+        """Embedded input with the branch augmentation applied. Call once PER
+        BRANCH so each draws its own mask. A no-op unless aug_mode="input",
+        so aug_mode="loop" behaves exactly as before."""
+        return self.in_drop(self.embed(x))
 
     def step(self, z):
         """One loop iteration: the whole block applied once."""

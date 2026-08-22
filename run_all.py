@@ -20,7 +20,7 @@ import sys
 REPO = os.path.dirname(os.path.abspath(__file__))
 # Default experiment. E3 (predictor asymmetry) is available via
 #   python3 run_all.py --experiments phase1c_mlp_predictor
-DEFAULT_PLAN = ["phase2_allsteps"]
+DEFAULT_PLAN = ["phase2_inputaug"]
 
 # Verdict thresholds, calibrated on E1 (healthy at init ~1.0; E1 hit 0.19 by
 # step 21 and 0.006 by step 421).

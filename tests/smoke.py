@@ -290,4 +290,37 @@ print(f"[15] all-steps: n={prof['n'][0]}..{prof['n'][-1]}, w_rep "
       f"{prof['w_rep'][0]:.2f}->{prof['w_rep'][-1]:.2f}, single-n equivalence "
       f"{l_all.item():.6f}=={l_one.item():.6f}  OK")
 
+# 16. aug_mode: where the noise enters
+base = dict(vocab_size=512, d_model=64, n_layers=2, n_heads=2, n_kv_heads=1,
+            head_dim=32, d_mlp=128, max_seq_len=64, dropout=0.3)
+xi, _ = bins.sample(rng, 4, 64)
+
+m_loop = SimLoop(SimLoopConfig(**base, aug_mode="loop")).train()
+a, b = m_loop.embed_aug(xi), m_loop.embed_aug(xi)
+assert torch.allclose(a, b), "loop mode must not perturb the embedding"
+r1, _ = m_loop.forward_loops(a, 3)
+r2, _ = m_loop.forward_loops(a, 3)
+assert not torch.allclose(r1, r2), "loop mode must be stochastic inside the loop"
+
+m_in = SimLoop(SimLoopConfig(**base, aug_mode="input")).train()
+a, b = m_in.embed_aug(xi), m_in.embed_aug(xi)
+assert not torch.allclose(a, b), "input mode must perturb the embedding per branch"
+r1, _ = m_in.forward_loops(a, 3)
+r2, _ = m_in.forward_loops(a, 3)
+assert torch.allclose(r1, r2), "input mode loop must be deterministic"
+cos0 = torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0)
+assert 0.5 < cos0 < 0.999, f"branch separation at z0 implausible: {cos0}"
+# and it trains
+t_in = TrainConfig(K=5, n_min=1, all_steps=True, batch_size=4, seq_len=64,
+                   consist_weight=1.0, loop_ce_weight=0.15,
+                   loop_ce_mode="logkl", var_weight=25.0, cov_weight=1.0,
+                   depth_schedule="hill", depth_schedule_power=2.0,
+                   depth_schedule_n0=6.0, grad_checkpoint=False)
+xb, yb = bins.sample(rng, 4, 64)
+l, p_, d_ = loss_step_all(m_in, xb, yb, t_in, need_diag=True)
+assert torch.isfinite(l) and "consist" in p_
+l.backward()
+print(f"[16] aug_mode: loop=embedding untouched+stochastic loop; "
+      f"input=embedding perturbed (cos {cos0:.3f})+deterministic loop  OK")
+
 print("\nALL SMOKE TESTS PASSED")

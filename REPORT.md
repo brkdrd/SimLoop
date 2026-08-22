@@ -577,3 +577,61 @@ information: the probe correctly fails to beat unigram there.
 Probe heads are diagnostic — discarded, never checkpointed, and outside the
 model's parameter budget. `run_all.py` runs the probe automatically after
 eval.
+
+---
+
+## E8: `phase2_inputaug` — augmentation at the input, deterministic loop
+
+**Status: configured, not yet run.** Fixes a discrepancy between the
+specified architecture and what E1-E7 actually ran.
+
+### The discrepancy
+
+The specified design is "two dropouts of the same input are passed into the
+network" — augmentation applied ONCE, at the input. What E1-E7 ran was
+`z0 = model.embed(x)` shared by BOTH branches (train.py:140), with the
+branches diverging only through ordinary transformer dropout inside the
+block (model.py:90,115,116), **resampled at every one of the K loop
+applications**. There was no input augmentation at all.
+
+This was an implementation choice, following SimCSE's finding that dropout
+beats discrete text augmentation. It is not equivalent to the spec, and the
+difference has a measurable consequence.
+
+### Why the spec's version is the better experiment
+
+CLAUDE.md's guiding principle is that the loop should be **contractive in
+nuisance directions**. With a perturbation injected once and a deterministic
+loop, branch agreement as a function of depth measures exactly that: rising
+`consist_cos` with k IS contraction of the nuisance. With fresh noise at
+every loop, contraction cannot be measured, because new nuisance arrives
+faster than the loop can remove it.
+
+E7 showed this directly: `consist_cos` fell monotonically with depth
+(0.786 at n=1 -> 0.601 at n=14) **despite** the schedule weighting
+consistency more heavily at depth. That profile is not the schedule failing;
+it is noise accumulation outrunning it.
+
+### Change
+
+`SimLoopConfig.aug_mode`:
+- `"loop"` (E1-E7 behaviour, preserved): layer dropout p, `in_drop` p=0.
+- `"input"` (E8): `in_drop` p=dropout applied to the embedding once per
+  branch, layer dropout forced to 0, so the loop is fully deterministic.
+
+Both loss paths and `validate()` now call `model.embed_aug(x)` once per
+branch rather than sharing one `z0`. In `"loop"` mode `embed_aug` is exactly
+`embed`, so E1-E7 remain bit-for-bit reproducible.
+
+Measured branch separation at z0 with p=0.3: cosine 0.695.
+
+### What E8 tests
+
+`consist_cos` vs depth becomes the headline diagnostic, and its SIGN is the
+result:
+- **rising with k** -> the loop contracts input nuisance, which is the
+  property the whole method is premised on;
+- **flat** -> the loop is isometric in the nuisance directions;
+- **falling** -> the loop AMPLIFIES input perturbations, which would mean
+  depth is actively destroying information and would explain the flat CE
+  curve in E7 far better than anything proposed so far.

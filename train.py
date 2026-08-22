@@ -137,13 +137,13 @@ def loss_step_all(model, x, y, t: TrainConfig, need_diag=False):
     (gradients are linear in the loss), at a fraction of the cost of K
     separate backward passes.
     """
-    z0 = model.embed(x)
-    za, sa = model.forward_loops(z0, t.K, grad_checkpoint=t.grad_checkpoint,
-                                 collect=True)
+    za, sa = model.forward_loops(model.embed_aug(x), t.K,
+                                 grad_checkpoint=t.grad_checkpoint, collect=True)
     pa = [model.post(s) for s in sa]                      # index 0..K
     pb = None
     if t.consist_weight > 0:
-        _, sb = model.forward_loops(z0, t.K, grad_checkpoint=t.grad_checkpoint,
+        _, sb = model.forward_loops(model.embed_aug(x), t.K,
+                                    grad_checkpoint=t.grad_checkpoint,
                                     collect=True)
         pb = [model.post(s) for s in sb]
 
@@ -208,9 +208,9 @@ def loss_step_all(model, x, y, t: TrainConfig, need_diag=False):
 
 def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
     """One siamese forward at pair depth n. Returns (loss, parts, diag)."""
-    z0 = model.embed(x)
     collect = need_diag or t.progress_weight > 0 or t.loop_ce_weight > 0
-    za, sa = model.forward_loops(z0, n + 1, grad_checkpoint=t.grad_checkpoint,
+    za, sa = model.forward_loops(model.embed_aug(x), n + 1,
+                                 grad_checkpoint=t.grad_checkpoint,
                                  collect=collect)
     pa = model.post(za)
     parts = {}
@@ -219,7 +219,8 @@ def loss_step(model, x, y, t: TrainConfig, n, need_diag=False):
     eff_consist = t.consist_weight * w_cons
     if eff_consist > 1e-8:
         # second dropout branch only exists to serve the consistency term
-        zb, _ = model.forward_loops(z0, n + 1, grad_checkpoint=t.grad_checkpoint)
+        zb, _ = model.forward_loops(model.embed_aug(x), n + 1,
+                                    grad_checkpoint=t.grad_checkpoint)
         parts["consist"] = _consist(model, pa, model.post(zb))
         loss = loss + eff_consist * parts["consist"]
     if t.ce_weight > 0:
@@ -263,9 +264,9 @@ def validate(model, val_bins, mcfg, t: TrainConfig, device, seed=12345):
             torch.cuda.manual_seed_all(seed)
         for x, _ in val_bins.sequential_batches(t.batch_size, t.seq_len, t.val_batches):
             x = x.to(device)
-            z0 = model.embed(x)
-            za, sa = model.forward_loops(z0, t.K, collect=t.loop_ce_weight > 0)
-            zb, _ = model.forward_loops(z0, t.K)
+            za, sa = model.forward_loops(model.embed_aug(x), t.K,
+                                         collect=t.loop_ce_weight > 0)
+            zb, _ = model.forward_loops(model.embed_aug(x), t.K)
             pa = model.post(za)
             cons.append(_consist(model, pa, model.post(zb)).item())
             var_l.append(variance_loss(pa).item())
@@ -365,6 +366,10 @@ def main():
         print(f"             repulsion dominates for n < {cross} "
               f"(crossover at n={cross})")
     print(f"  predictor: {pred}")
+    print(f"  augment:   {mcfg.aug_mode} (p={mcfg.dropout})" + (
+        "  <- noise once at the embedding, loop deterministic"
+        if mcfg.aug_mode == "input" else
+        "   <- noise resampled inside every loop application"))
     if t.all_steps:
         print(f"  loops:     K={t.K} | loss at EVERY step n in "
               f"[{t.n_min},{t.K - 1}] ({t.K - t.n_min} terms), gradients "
