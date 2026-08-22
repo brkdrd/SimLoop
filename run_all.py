@@ -126,6 +126,10 @@ def main():
     ap.add_argument("--work-dir", default=None)
     ap.add_argument("--k-max", type=int, default=24)
     ap.add_argument("--skip-smoke", action="store_true")
+    ap.add_argument("--probe-depths", default="1,2,4,8,16",
+                    help="depths for the frozen-feature linear probe")
+    ap.add_argument("--probe-tokens", type=int, default=10_000_000,
+                    help="linear-probe training tokens (0 disables)")
     args = ap.parse_args()
 
     work = args.work_dir or ("/kaggle/working" if os.path.isdir("/kaggle/working")
@@ -173,6 +177,10 @@ def main():
             if os.path.exists(tok):
                 run([sys.executable, "probe.py", "--ckpt", ckpt,
                      "--tokenizer", tok, "--k-max", str(args.k_max)])
+            if args.probe_tokens > 0:
+                run([sys.executable, "probe_lm.py", "--ckpt", ckpt,
+                     "--data-dir", data, "--depths", args.probe_depths,
+                     "--tokens", str(args.probe_tokens)])
         results[name] = verdict(out_dir)
 
     print("\n" + "=" * 72)

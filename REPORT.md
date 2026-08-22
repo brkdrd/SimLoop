@@ -514,3 +514,66 @@ not only in the post-hoc eval sweep.
 Guards read `batch-collapse=yes | depth/idempotence=yes` — var=25, cov=1
 retained from E6 on the E1/E4/E5 evidence that nothing else prevents batch
 collapse. `ce_weight` still 0.
+
+### Outcome
+
+**The first run where the SSL objective behaves as designed. No collapse,
+idempotence genuinely defeated — and still no measurable language content.**
+10M-token probe, 611 steps, ~98 min.
+
+| metric | E1 | E2 | E4 | E5 | **E7** |
+|---|---|---|---|---|---|
+| std_ratio (final) | 0.001 | 0.997 | 0.010 | collapsed | **0.930** |
+| erank / 384 | ~150 | ~360 | ~9 | — | **353** |
+| branch_cos | 1.000 | 0.849 | 0.9997 | — | **0.646** |
+| rel_step | 1e-4 | 0.049 | 0.011 | — | **0.322** |
+| step_cos | 1.000 | 0.9988 | 0.9999 | — | **0.941** |
+| loop_ce KL | — | — | 6.7e-6 | — | **5.33** |
+
+1. **Idempotence is defeated, decisively.** KL rose 0.045 -> 5.33 (~120x),
+   `rel_step` 0.047 -> 0.32, `step_cos` 0.999 -> 0.941. Per-step KL at
+   step 601 reaches 11.1 at n=1. Against E4's KL of 6.7e-6 this is a
+   different regime entirely, and it validates `logkl`: the 1/KL gradient
+   did exactly what it was added for.
+2. **A phase transition at step ~320.** `loop_ce_h` fell 5.44 -> 2.33 while
+   KL rose 0.1 -> 5.3. H falling means states stopped being near-uniform
+   across features, i.e. moved AWAY from the constant vector E4 converged
+   to. The two failure modes are visibly anti-correlated here.
+3. **The depth structure came out backwards.** The schedule weights
+   consistency more with depth, but achieved agreement runs the other way:
+   at step 601 `consist_cos` is 0.786 at n=1 and 0.601 at n=14, decreasing
+   monotonically. Independent dropout is applied at every loop, so branch
+   divergence ACCUMULATES with depth faster than the rising consistency
+   weight can pull it back. The schedule's intent (detail shallow,
+   agreement deep) is fighting the architecture's noise accumulation.
+4. **No depth benefit in CE.** k=1..24 val CE oscillates in 9.84-9.89 with
+   no trend (best k=2 at 9.8415, k=24 at 9.8564). Flat, not saturating —
+   there is no curve to speak of.
+5. **Unigram baseline measured for the first time: ce=7.5476, ppl=1896.10,
+   bpb=2.6392.** E7's val CE of 9.861 is 2.31 nats WORSE than context-free
+   token frequencies, and worse than uniform (9.7041). As in every phase-1
+   run this is dominated by the untrained tied head, so it bounds nothing
+   about the representations — which is exactly what motivated `probe_lm.py`.
+6. **Abstraction probe:** gap peaks at 0.0067 (k=7) and decays to ~0 by
+   k=16, same shape as E2 at slightly larger magnitude. Absolute cosines
+   rose to ~0.45-0.50 (E2: ~0.18), so states are globally more similar
+   while category structure remains ~1% of that similarity.
+
+### New tool: `probe_lm.py`
+
+Every phase-1 eval conflates "are the representations informative" with
+"is the tied head trained". The linear probe separates them: freeze the
+model, train one linear readout (d -> vocab, with bias) per depth on frozen
+post-RMSNorm states, report val CE per depth.
+
+Because the readout has a bias, a zero-weight probe reproduces the unigram
+distribution exactly, so **unigram (7.5476) is the probe's floor** and any
+CE below it is genuine context information carried by the loop state. A
+randomly-initialised model of identical shape is probed as a control, so a
+win must be attributable to training rather than to the probe's own
+capacity. Validated on i.i.d. synthetic data containing no context
+information: the probe correctly fails to beat unigram there.
+
+Probe heads are diagnostic — discarded, never checkpointed, and outside the
+model's parameter budget. `run_all.py` runs the probe automatically after
+eval.
