@@ -625,7 +625,80 @@ branch rather than sharing one `z0`. In `"loop"` mode `embed_aug` is exactly
 
 Measured branch separation at z0 with p=0.3: cosine 0.695.
 
-### What E8 tests
+### Outcome
+
+**Two findings: the loop IS contractive in nuisance directions for the first
+~2 steps (first direct evidence for the core hypothesis), and the loop has
+settled into a PERIOD-3 LIMIT CYCLE that satisfies every anti-idempotence
+term while going nowhere.**
+
+#### Contraction (the measurement E8 was built for)
+
+Dropout at p=0.1 gives an expected branch cosine at z0 of (1-p) = 0.900.
+The profile at step 601 (entries are depths 2..15):
+
+| depth | 0 (z0) | 2 | 3 | 5 | 8 | 11 | 15 |
+|---|---|---|---|---|---|---|---|
+| consist_cos | 0.900 | **0.973** | 0.971 | 0.958 | 0.944 | 0.930 | 0.914 |
+| divergence (1-cos) | 0.100 | **0.027** | 0.029 | 0.042 | 0.056 | 0.070 | 0.086 |
+
+The first two loops **contract the input perturbation 3.7x** (0.100 ->
+0.027). From depth 2 onward it **expands 3.2x** (0.027 -> 0.086). So the
+answer to E8's question is neither of the simple options: the loop is
+strongly contractive at first and mildly expansive thereafter. Training
+moved it toward contraction (at step 81 the depth-2 cosine was only 0.816),
+so the property is learnable — it just does not persist with depth.
+
+#### The period-3 limit cycle
+
+KL between consecutive states, step 601, by n:
+
+| n | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| KL | 15.2 | **3.9** | 12.9 | 13.4 | **3.9** | 12.4 | 12.9 | **3.6** | 11.3 | 11.6 | **3.4** | 9.5 | 9.1 | **3.0** |
+
+Low exactly at n = 2, 5, 8, 11, 14 (n = 2 mod 3). The eval k-sweep carries
+the same period: val CE is best at k = 2 mod 3 (9.8156-9.8265) and worst at
+k = 1 mod 3 (9.8705-9.8783), and `step_cos` peaks at k = 0 mod 3.
+
+`z_{n+3} ~ z_n`. Consecutive states differ enormously, so `logkl` reports
+complete success (KL up to 15.2), while the trajectory returns to itself
+every three steps and accumulates nothing.
+
+**This is the third degenerate maximizer found, completing a pattern:**
+
+| term | intended meaning | degenerate maximizer | run |
+|---|---|---|---|
+| `progress` (displacement) | states must move | a pure rotation | E2 |
+| `loop_ce` mode `ce` | states must differ | a constant vector | E4 |
+| `loop_ce` mode `logkl` | states must diverge | a period-3 limit cycle | E8 |
+
+**Lesson: no measure of LOCAL dissimilarity between consecutive states can
+force GLOBAL progress.** Every such term is satisfied by some orbit that
+never converges and never improves. An anti-idempotence objective has to be
+anchored to the task — e.g. requiring CE at depth n+1 to beat CE at depth n
+— which is only definable once `ce_weight > 0`. Three independent
+formulations have now failed in the same way for the same structural reason.
+
+#### Other measurements
+
+- No collapse: std_ratio 0.893, erank 364/384.
+- Abstraction probe gap is now NEGATIVE at every k (-0.001 to -0.0067):
+  within-category cosine is slightly BELOW across-category. E7's gap was
+  weakly positive. Either way it is under 1% of the ~0.5 baseline
+  similarity, so there is no category structure in either direction.
+- val CE 9.837 at K=15, still above uniform: the tied head remains
+  untrained, as in every phase-1 run.
+
+#### New diagnostic: `cycle_spectrum` in `eval.py`
+
+Reports mean `cos(z_k, z_{k+lag})` for lag 1..6 and flags a peak away from
+lag 1 as a limit cycle. Validated on synthetic trajectories: a period-3
+sequence peaks at lags 3 and 6 (cos 1.000) while monotone drift decays
+smoothly (0.382 -> 0.318). Every future eval reports it automatically, so
+this failure mode cannot go unnoticed again.
+
+### What E8 tested
 
 `consist_cos` vs depth becomes the headline diagnostic, and its SIGN is the
 result:
