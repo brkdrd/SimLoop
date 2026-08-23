@@ -26,6 +26,11 @@ DEFAULT_PLAN = ["stack_k1", "stack_k2", "stack_k4", "stack_k8"]
 
 # The phase-1/2 SSL configs (E1-E8) still run:
 #   python3 run_all.py --experiments phase2_inputaug
+#
+# E10 compresses a saturated looped model into a shallow one. The compression
+# configs read `stack_k4` as a frozen teacher, so it must have been trained
+# first (in this session or a previous one, under the same work dir):
+#   python3 run_all.py --experiments stack_compress_k1,stack_compress_k2,stack_k1_60m
 
 # Verdict thresholds, calibrated on E1 (healthy at init ~1.0; E1 hit 0.19 by
 # step 21 and 0.006 by step 421).

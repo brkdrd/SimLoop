@@ -1014,3 +1014,89 @@ deeper the effective network. K=8's result will therefore be a lower bound on
 what K=8 can do, not a verdict on it. Separating "looping hurts" from
 "looping needs a smaller LR / depth-scaled init" needs an LR sweep at fixed K,
 which has not been run.
+
+
+---
+
+# E10: `stack_compress_*` — can one application do what four were doing?
+
+**Pre-registered before running**, on top of E9's completed K=1/2/4 results.
+
+## The idea (user's)
+
+E9 showed the loops never become redundant on their own — `gap_1_K` *grows*.
+So stop waiting for it: let the model saturate at K=4, freeze it, and then
+**train it to reproduce its own depth-4 predictions using a single
+application**. If that succeeds, the loops were a training device after all:
+you pay K=4 during training and ship a K=1 model.
+
+## Why the teacher must be frozen
+
+The E9 variant `stack_k4_distill` uses a live self-teacher with a stop-grad.
+Stop-grad blocks the gradient through the target but **not** the effect of the
+shared weights: the student term updates the same parameters the teacher reads,
+so the loss can be reduced by *degrading the depth-4 branch* toward the shallow
+one instead of lifting the shallow branch toward it. A frozen copy fixes the
+target at the saturated quality level and removes that escape route entirely.
+Smoke test [16] pins the teacher's immutability and confirms self-KL = 0 at
+matched depth.
+
+Distillation is on the **output distribution** (KL, Hinton T² scaling), because
+"match the predictions from itself" is a statement about predictions, not
+hidden states.
+
+## The runs
+
+| config | student | teacher | init from | asks |
+|---|---|---|---|---|
+| `stack_compress_k1` | K=1 | `stack_k4` @ k=4 | `stack_k4` | can 1 application replace 4? |
+| `stack_compress_k2` | K=2 | `stack_k4` @ k=4 | `stack_k4` | can 2 replace 4? (easier target, makes it a curve) |
+| `stack_compress_k1_fromk1` | K=1 | `stack_k4` @ k=4 | `stack_k1` | does the deep model's signal push an already-good shallow model further? |
+| `stack_k1_60m` | K=1 | — | — | **the control**: plain CE at the same 60M total budget |
+
+All compression runs are 30M tokens on top of `stack_k4`'s 30M, so
+**60M tokens total** — which is why `stack_k1_60m` exists and why
+`compare.py` now charges every run for tokens and FLOPs it *inherited*
+(`tokens_total` / `flops_total`). Without that, compression would look free.
+
+## The number to beat, and the ceiling on the payoff
+
+From E9's full-val sweep: `stack_k4` scores **5.1792** at k=1 and **4.6072** at
+k=4, so the compression has **0.572 nats** to close. But `stack_k1` trained
+from scratch already reaches **4.6284**. So:
+
+- total success (student at K=1 reaches 4.6072) is worth **0.021 nats** over
+  plain K=1 training;
+- the experiment is therefore **not** worth running for the perplexity.
+
+It is worth running for the question underneath it: **is the depth-4
+computation expressible in one application at all?** That separates recurrence
+buying *expressivity* from recurrence buying *optimisation*, and E9 cannot
+answer it. The answer also transfers: if depth-K work compresses into one
+application here, the same recipe applies wherever the K-vs-1 gap is larger.
+
+## Predictions
+
+1. **A residual gap will survive.** E9's `gap_1_K` grew monotonically
+   (0.127 → 0.593 for K=4), i.e. the depth-4 function became *less* like
+   anything depth-1 can do as training went on. So `stack_compress_k1` should
+   close much of the 0.572 nats but not all of it. Full closure would overturn
+   E9's reading and mean the extra loops were doing compressible work.
+2. **`stack_compress_k2` closes more of the gap than `stack_compress_k1`** —
+   two applications are a strictly richer function class than one.
+3. **Pure distillation (`ce_weight = 0`) is capped by the teacher** and lands
+   at or slightly above the teacher's 4.6072; the CE term is what allows a
+   student to pass its teacher.
+4. **Against `stack_k1_60m`, the compressed model wins by at most ~0.02 nats,
+   and may simply tie.** The teacher is only 0.021 nats better than a
+   scratch-trained K=1 model, so there is very little to transfer. A win
+   larger than that would have to come from distillation's regularisation
+   effect rather than from the teacher's extra quality.
+5. **`teach_agree` (student/teacher top-1 match) plateaus well below 1.0.**
+   If it approaches 1.0 while CE stays behind, the student is matching the
+   teacher's argmax but not its calibration.
+
+## Outcome
+
+*Not yet run.* Requires `stack_k4` to exist; the trainer resolves it as a
+sibling run and exits with instructions if it does not.

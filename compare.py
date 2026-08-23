@@ -43,6 +43,12 @@ def load_run(out_dir):
     # a resumed run can repeat steps; keep the last record per step
     dedup = {r["step"]: r for r in vals}
     vals = [dedup[s] for s in sorted(dedup)]
+    # A compression run inherits its teacher's data and compute. Charging it
+    # only for its own phase would make it look free; fall back to the plain
+    # counters for runs that inherited nothing.
+    for v in vals:
+        v.setdefault("tokens_total", v.get("tokens"))
+        v.setdefault("flops_total", v.get("flops"))
     cfg_p = os.path.join(out_dir, "config.json")
     cfg = json.load(open(cfg_p)) if os.path.exists(cfg_p) else {}
     ev_p = os.path.join(out_dir, "eval_results.json")
@@ -74,19 +80,21 @@ def reach(vals, target, xkey):
 def fmt(v, kind):
     if v is None:
         return "     -"
-    if kind == "tokens":
+    if kind == "tokens_total":
         return f"{v / 1e6:6.1f}"
     if kind == "step":
         return f"{v:6.0f}"
-    if kind == "flops":
+    if kind == "flops_total":
         return f"{v / 1e15:6.2f}"
     if kind == "elapsed_s":
         return f"{v / 60:6.1f}"
     return f"{v:6.2f}"
 
 
-UNITS = {"tokens": ("tokens", "M tokens"), "step": ("step", "steps"),
-         "flops": ("flops", "PFLOPs"), "elapsed_s": ("elapsed_s", "minutes")}
+UNITS = {"tokens_total": ("tokens", "M tokens (incl. inherited)"),
+         "step": ("step", "steps"),
+         "flops_total": ("flops", "PFLOPs (incl. inherited)"),
+         "elapsed_s": ("elapsed_s", "minutes")}
 
 
 def main():
@@ -149,6 +157,8 @@ def main():
         kcell = str(tc.get("K"))
         if last.get("K") != tc.get("K"):
             kcell += f" -> {last.get('K')}"
+        if tc.get("teacher_run"):
+            kcell += f" <= {tc['teacher_run']}@{tc.get('teacher_k')}"
         emit(f"| `{r['name']}` | {kcell} | "
              f"{format(params, ',') if params else '-'} | {tps:,} | "
              f"{fpt:,.0f} | {last['val_ce']:.4f} | {last['val_ppl']:.1f} | "
@@ -228,8 +238,8 @@ def main():
                 pts = [(x, y) for x, y in zip(xs, ys) if x is not None]
                 if not pts:
                     continue
-                scale = {"tokens": 1e6, "flops": 1e15, "elapsed_s": 60,
-                         "step": 1}[xkey]
+                scale = {"tokens_total": 1e6, "flops_total": 1e15,
+                         "elapsed_s": 60, "step": 1}[xkey]
                 # matplotlib hides legend labels that start with "_"
                 ax.plot([p[0] / scale for p in pts], [p[1] for p in pts],
                         marker="o", ms=3, label=r["name"].lstrip("_") or r["name"])

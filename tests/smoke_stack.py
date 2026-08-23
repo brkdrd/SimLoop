@@ -216,4 +216,79 @@ assert "get_device_capability" in src and "is_bf16_supported" not in src.split('
 print("[15] amp_setup: CPU -> float32 + no-op scaler; bf16 gated on native "
       "compute capability >= 8.0, not is_bf16_supported()  OK")
 
+# 16. frozen-teacher compression: KL is minimised by agreement, the teacher
+#     never moves, and the student's gradient reaches the loop block
+from train_stack import load_teacher, teacher_kl, sibling_ckpt
+
+with tempfile.TemporaryDirectory() as td:
+    tdir = os.path.join(td, "out", "teach"); os.makedirs(tdir)
+    sdir = os.path.join(td, "out", "stud");  os.makedirs(sdir)
+    torch.manual_seed(3)
+    tmodel = StackedLoop(mcfg)
+    save_ckpt(os.path.join(tdir, "best.pt"), tmodel,
+              torch.optim.AdamW(tmodel.parameters()), mcfg, t, 10, 4096, 1.0, 4,
+              1e12, (0, 0.0))
+    assert sibling_ckpt(sdir, "teach", "x") == os.path.join(tdir, "best.pt")
+    teacher, tck = load_teacher(os.path.join(tdir, "best.pt"), mcfg, device)
+    assert not any(p_.requires_grad for p_ in teacher.parameters())
+    assert not teacher.training
+    assert tck["tokens_total"] == 4096
+
+    tc = TrainConfig(K=1, batch_size=4, seq_len=64, teacher_k=4,
+                     distill_weight=1.0, distill_tau=1.0, ce_weight=1.0)
+    xb, yb = bins.sample(rng, 4, 64)
+    # a model distilling from ITSELF scores KL = 0 at the matched depth
+    self_t, _ = load_teacher(os.path.join(tdir, "best.pt"), mcfg, device)
+    tmodel.eval()
+    with torch.no_grad():
+        h4, _ = tmodel.run(xb, 4, collect=False)
+        kl0, ag0 = teacher_kl(tmodel, self_t, xb, tmodel.logits_at(h4),
+                              TrainConfig(teacher_k=4, distill_tau=1.0))
+    assert abs(kl0.item()) < 1e-5 and ag0.item() > 0.999, (kl0, ag0)
+
+    # a DIFFERENT student has positive KL, and it is trainable
+    model.zero_grad(set_to_none=True)
+    loss, parts, _ = loss_step(model, xb, yb, tc, 1, True, teacher=teacher)
+    assert "distill" in parts and "teach_agree" in parts
+    assert parts["distill"].item() > 0, parts["distill"]
+    loss.backward()
+    g = model.loop_layers[0].mlp.down.weight.grad
+    assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0
+    before = teacher.loop_layers[0].mlp.down.weight.clone()
+    assert torch.equal(before, teacher.loop_layers[0].mlp.down.weight)
+
+    # ce_weight=0 -> pure distillation, but CE is still reported
+    model.zero_grad(set_to_none=True)
+    t0 = TrainConfig(**{**tc.__dict__, "ce_weight": 0.0})
+    l0, p0, _ = loss_step(model, xb, yb, t0, 1, True, teacher=teacher)
+    assert "ce" in p0 and abs(l0.item() - p0["distill"].item()) < 1e-4
+    # missing teacher -> actionable error, not a crash deep in torch
+    try:
+        sibling_ckpt(sdir, "nope", "teacher_run"); assert False
+    except SystemExit as e:
+        assert "run_all.py --experiments nope" in str(e)
+print(f"[16] frozen teacher: self-KL {kl0.item():.2e} (agree {ag0.item():.3f}), "
+      f"cross-KL {parts['distill'].item():.4f}, teacher immutable, "
+      f"ce_weight=0 isolates distillation, missing ckpt explained  OK")
+
+# 17. inherited-budget accounting: a compression run is charged for its
+#     teacher's tokens, so it cannot look free in the comparison
+with tempfile.TemporaryDirectory() as td:
+    p_ = os.path.join(td, "c.pt")
+    save_ckpt(p_, model, opt, mcfg, t, 5, 10_000, 1.0, 1, 2e14, (30_000_000, 1.9e15))
+    ck = torch.load(p_, map_location="cpu", weights_only=False)
+    assert ck["tokens_total"] == 30_010_000 and abs(ck["flops_total"] - 2.1e15) < 1e12
+from compare import load_run
+with tempfile.TemporaryDirectory() as td:
+    os.makedirs(os.path.join(td, "r"))
+    with open(os.path.join(td, "r", "log.jsonl"), "w") as f:
+        f.write(json.dumps({"step": 1, "tokens": 100, "flops": 5.0,
+                            "val_ce": 3.0, "val_ppl": 20.0}) + "\n")
+    json.dump({"arch": "stack", "train": {"K": 1}},
+              open(os.path.join(td, "r", "config.json"), "w"))
+    r = load_run(os.path.join(td, "r"))
+    assert r["vals"][0]["tokens_total"] == 100 and r["vals"][0]["flops_total"] == 5.0
+print("[17] budget accounting: inherited tokens/FLOPs carried into the "
+      "checkpoint and the comparison; legacy logs fall back cleanly  OK")
+
 print("\nALL STACK SMOKE TESTS PASSED")

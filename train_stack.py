@@ -14,6 +14,13 @@ two follow-on ideas:
                      having been useful.
   anytime_ce      -- CE at every intermediate depth (deep supervision), which
                      is what makes an early exit legitimate.
+  teacher_run     -- COMPRESSION phase: distil a FROZEN, already-saturated
+                     checkpoint's depth-`teacher_k` predictions into this
+                     model at depth K. This is the "once it saturates, train
+                     it to do in one step what it was doing in four" test.
+                     Frozen matters: with a live self-teacher the target can
+                     be met by degrading the deep branch instead of improving
+                     the shallow one, since the weights are shared.
 
 k_schedule implements "the loops become redundant, so drop them":
   const      -- K fixed.
@@ -66,6 +73,12 @@ class TrainConfig:
     beta1: float = 0.9
     beta2: float = 0.95
     grad_clip: float = 1.0
+    ce_weight: float = 1.0           # 0 = pure distillation
+    # Compression phase (all three are run NAMES resolved as siblings under
+    # <work>/out/, so the same config works on Kaggle and locally).
+    teacher_run: str = ""            # frozen teacher checkpoint's run name
+    teacher_k: int = 0               # depth to read the teacher at (0 = its own K)
+    init_from_run: str = ""          # start from this run's weights (fresh optimizer)
     distill_weight: float = 0.0
     distill_space: str = "hidden"    # hidden | logits
     distill_depths: str = "first"    # first | all
@@ -130,13 +143,70 @@ def distill_term(model, states, K, t: TrainConfig):
     raise ValueError(f"unknown distill_space: {t.distill_space}")
 
 
-def loss_step(model, x, y, t: TrainConfig, K, distill_on, need_diag=False):
+def sibling_ckpt(out_dir, run_name, what):
+    """Resolve <work>/out/<run_name>/best.pt from this run's out_dir."""
+    p = os.path.join(os.path.dirname(os.path.abspath(out_dir)), run_name, "best.pt")
+    if not os.path.exists(p):
+        raise SystemExit(
+            f"{what} checkpoint not found: {p}\n"
+            f"Run `python3 run_all.py --experiments {run_name}` first.")
+    return p
+
+
+def load_teacher(path, mcfg, device):
+    """Frozen teacher: eval mode, no grads, architecture must match."""
+    ck = torch.load(path, map_location=device, weights_only=False)
+    assert ck.get("arch") == "stack", f"{path} is not a stack checkpoint"
+    tcfg = StackConfig(**ck["model_cfg"])
+    assert asdict(tcfg) == asdict(mcfg), (
+        "teacher architecture differs from the student's; distillation would "
+        "not be comparing like with like")
+    teacher = StackedLoop(tcfg).to(device)
+    teacher.load_state_dict(ck["model"])
+    teacher.eval()
+    for prm in teacher.parameters():
+        prm.requires_grad_(False)
+    return teacher, ck
+
+
+def teacher_kl(model, teacher, x, student_logits, t: TrainConfig):
+    """KL(teacher@teacher_k || student@K) on the output distribution.
+
+    "Match the predictions from itself" taken literally: the target is the
+    saturated model's next-token distribution, not its hidden state. The T^2
+    factor is Hinton's, so distill_weight means the same thing at any
+    temperature.
+    """
+    V = model.cfg.vocab_size
+    with torch.no_grad():
+        th, _ = teacher.run(x, t.teacher_k, collect=False)
+        logp_t = F.log_softmax(
+            teacher.logits_at(th).reshape(-1, V).float() / t.distill_tau, -1)
+    logp_s = F.log_softmax(
+        student_logits.reshape(-1, V).float() / t.distill_tau, -1)
+    kl = F.kl_div(logp_s, logp_t, log_target=True, reduction="batchmean")
+    with torch.no_grad():
+        agree = (logp_s.argmax(-1) == logp_t.argmax(-1)).float().mean()
+    return kl * (t.distill_tau ** 2), agree
+
+
+def loss_step(model, x, y, t: TrainConfig, K, distill_on, need_diag=False,
+              teacher=None):
     V = model.cfg.vocab_size
     h, states = model.run(x, K, collect=True, grad_checkpoint=t.grad_checkpoint)
     logits = model.logits_at(h)
+    # CE is always computed (it is the metric), but only enters the loss when
+    # ce_weight > 0, so a pure-distillation ablation stays observable.
     ce = F.cross_entropy(logits.reshape(-1, V).float(), y.reshape(-1))
-    loss = ce
     parts = {"ce": ce.detach()}
+    loss = t.ce_weight * ce if t.ce_weight > 0 else torch.zeros(
+        (), device=x.device, dtype=torch.float32)
+
+    if teacher is not None and distill_on and t.distill_weight > 0:
+        kl, agree = teacher_kl(model, teacher, x, logits, t)
+        parts["distill"] = kl.detach()
+        parts["teach_agree"] = agree
+        loss = loss + t.distill_weight * kl
 
     if t.anytime_ce_weight > 0 and K > 1:
         acc = 0.0
@@ -147,7 +217,7 @@ def loss_step(model, x, y, t: TrainConfig, K, distill_on, need_diag=False):
         parts["anytime_ce"] = anyt.detach()
         loss = loss + t.anytime_ce_weight * anyt
 
-    if distill_on and t.distill_weight > 0 and K > 1:
+    if teacher is None and distill_on and t.distill_weight > 0 and K > 1:
         d = distill_term(model, states, K, t)
         if d is not None:
             parts["distill"] = d.detach()
@@ -248,12 +318,17 @@ class _NullScaler:
 
 
 def save_ckpt(path, model, opt, mcfg, tcfg, step, tokens_seen, best_val, K_cur,
-              flops):
+              flops, inherited=(0, 0.0)):
     torch.save({"arch": "stack", "model": model.state_dict(),
                 "opt": opt.state_dict(), "model_cfg": asdict(mcfg),
                 "train_cfg": asdict(tcfg), "step": step,
                 "tokens_seen": tokens_seen, "best_val": best_val,
-                "K": K_cur, "flops": flops}, path)
+                "K": K_cur, "flops": flops,
+                # data/compute this model inherited from a pretrained
+                # checkpoint, so the 100M budget stays honestly accounted
+                "inherited_tokens": inherited[0], "inherited_flops": inherited[1],
+                "tokens_total": tokens_seen + inherited[0],
+                "flops_total": flops + inherited[1]}, path)
 
 
 def main():
@@ -294,6 +369,25 @@ def main():
     n_params = model.num_params()
     assert n_params <= 10_000_000, f"param budget exceeded: {n_params:,}"
 
+    # --- compression phase: inherit weights, attach a frozen teacher -----
+    inherited_tokens, inherited_flops = 0, 0.0
+    if t.init_from_run:
+        src = sibling_ckpt(out_dir, t.init_from_run, "init_from_run")
+        ck0 = torch.load(src, map_location=device, weights_only=False)
+        model.load_state_dict(ck0["model"])
+        inherited_tokens = ck0.get("tokens_total", ck0.get("tokens_seen", 0))
+        inherited_flops = ck0.get("flops_total", ck0.get("flops", 0.0))
+        print(f"[init] weights from {t.init_from_run} "
+              f"(step {ck0.get('step')}, {inherited_tokens:,} tokens inherited)")
+    teacher = None
+    if t.teacher_run:
+        tp = sibling_ckpt(out_dir, t.teacher_run, "teacher_run")
+        teacher, tck = load_teacher(tp, mcfg, device)
+        if t.teacher_k <= 0:
+            t.teacher_k = tck.get("K") or tck.get("train_cfg", {}).get("K", 1)
+        print(f"[teacher] frozen {t.teacher_run} at depth k={t.teacher_k} "
+              f"(step {tck.get('step')}, {tck.get('tokens_seen', 0):,} tokens)")
+
     amp_dtype, amp_ctx, scaler = amp_setup(device)
 
     tokens_per_step = t.batch_size * t.seq_len * t.grad_accum
@@ -308,7 +402,13 @@ def main():
         if t.k_schedule == "linear" else
         f" (drop_eps={t.drop_eps} nats, floor k={t.k_min})"
         if t.k_schedule == "auto_drop" else f" K={t.K} fixed"))
-    print(f"  loss:      ce=1.0 anytime_ce={t.anytime_ce_weight} "
+    if teacher is not None:
+        print(f"  MODE:      COMPRESSION - distil frozen {t.teacher_run}@k="
+              f"{t.teacher_k} into this model at K={t.K}")
+        print(f"             budget: {inherited_tokens/1e6:.1f}M tokens "
+              f"inherited + {t.max_tokens/1e6:.1f}M here = "
+              f"{(inherited_tokens + t.max_tokens)/1e6:.1f}M total")
+    print(f"  loss:      ce={t.ce_weight} anytime_ce={t.anytime_ce_weight} "
           f"distill={t.distill_weight}" + (
               f" ({t.distill_space}, depths={t.distill_depths}, "
               f"starts at {t.distill_start_frac:.0%} of the run)"
@@ -320,11 +420,21 @@ def main():
           f"(ratio {model.flops_per_token(t.K, t.seq_len) / model.flops_per_token(1, t.seq_len):.2f}x)")
     print(f"  amp:       {amp_dtype} (scaler={'on' if scaler.is_enabled() else 'off'})"
           f" | device {device}")
-    if t.distill_weight > 0 and t.distill_start_frac == 0.0:
+    if teacher is None and t.distill_weight > 0 and t.distill_start_frac == 0.0:
         print("  !! WARNING: distillation from step 0. Its global minimum is "
               "the loop block becoming the IDENTITY (h_1 == h_K for free). "
               "Watch rel_step and val CE at k=0.")
     print("=" * 60, flush=True)
+
+    if teacher is not None:
+        tv = validate(teacher, val_bins, t, device, t.teacher_k, amp_ctx, bpt)
+        byk = tv["val_ce_by_k"]
+        print(f"  TARGET:    teacher CE {byk[str(t.teacher_k)]:.4f} at k="
+              f"{t.teacher_k} (ppl {math.exp(byk[str(t.teacher_k)]):.2f})"
+              f"  <- the line to reach at K={t.K}")
+        print(f"             teacher at k={t.K}: {byk.get(str(t.K), float('nan')):.4f}"
+              f"  <- where the student starts if it inherited these weights")
+        print(f"             student must close {byk.get(str(t.K), 0) - byk[str(t.teacher_k)]:+.4f} nats", flush=True)
 
     decay = [p for p in model.parameters() if p.dim() >= 2]
     nodecay = [p for p in model.parameters() if p.dim() < 2]
@@ -370,7 +480,8 @@ def main():
             x, y = x.to(device), y.to(device)
             with amp_ctx():
                 loss, parts, d = loss_step(model, x, y, t, K, distill_on,
-                                           need_diag=need_diag and micro == 0)
+                                           need_diag=need_diag and micro == 0,
+                                           teacher=teacher)
             scaler.scale(loss / t.grad_accum).backward()
             diag = d or diag
             for k_, v in parts.items():
@@ -386,7 +497,9 @@ def main():
         if need_diag:
             rec = {"step": step, "tokens": tokens_seen, "lr": round(lr, 6),
                    "K": K, "elapsed_s": round(time.time() - t0, 1),
-                   "flops": flops, "gnorm": round(float(gnorm), 4),
+                   "flops": flops, "tokens_total": tokens_seen + inherited_tokens,
+                   "flops_total": flops + inherited_flops,
+                   "gnorm": round(float(gnorm), 4),
                    **{k_: round(v, 5) for k_, v in parts_acc.items()},
                    **({"diag": diag} if diag else {})}
             print(json.dumps(rec))
@@ -404,7 +517,8 @@ def main():
                     dropped = k_state
             rec = {"step": step, "tokens": tokens_seen,
                    "elapsed_s": round(time.time() - t0, 1), "flops": flops,
-                   **val}
+                   "tokens_total": tokens_seen + inherited_tokens,
+                   "flops_total": flops + inherited_flops, **val}
             if dropped is not None:
                 rec["k_dropped_to"] = dropped
             print("VAL " + json.dumps(rec))
@@ -416,14 +530,17 @@ def main():
             if val[t.best_metric] < best_val:
                 best_val = val[t.best_metric]
                 save_ckpt(os.path.join(out_dir, "best.pt"), model, opt, mcfg, t,
-                          step, tokens_seen, best_val, K, flops)
+                          step, tokens_seen, best_val, K, flops,
+                          (inherited_tokens, inherited_flops))
 
         if step % t.ckpt_every == 0 or tokens_seen >= t.max_tokens:
             save_ckpt(os.path.join(out_dir, "latest.pt"), model, opt, mcfg, t,
-                      step, tokens_seen, best_val, K, flops)
+                      step, tokens_seen, best_val, K, flops,
+                      (inherited_tokens, inherited_flops))
 
     save_ckpt(os.path.join(out_dir, "final.pt"), model, opt, mcfg, t, step,
-              tokens_seen, best_val, k_state, flops)
+              tokens_seen, best_val, k_state, flops,
+              (inherited_tokens, inherited_flops))
     print(f"done: {step} steps, {tokens_seen:,} tokens, "
           f"{flops:.3e} FLOPs, {time.time() - t0:.0f}s, "
           f"best {t.best_metric}={best_val:.4f}")
