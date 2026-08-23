@@ -361,7 +361,27 @@ The one open door: the per-FLOP efficiency of K=2 vs K=1 rises through the run
 (0.86x -> 0.97x) without crossing 1.0. Running that pair at the full 100M
 budget is the cheapest way to find out whether it ever does.
 
-## 9.5 First CE-anchored models in the project
+## 9.5 E10 result (2026-08-24): compression works, and is the wrong move
+
+Frozen K=4 teacher, student trained to reproduce its depth-4 predictions.
+
+- **The compression succeeds.** Student at K=1 closes the whole 0.5928-nat
+  gap and passes the teacher by 0.0908. One application does what four were
+  doing.
+- **The control kills it.** `stack_k1_60m` (plain K=1, same 60M tokens, no
+  teacher) reaches 4.3328 vs the student's 4.4643 — distillation cost
+  **0.1315 nats**. The teacher is frozen at 4.5551 while the student sails
+  past it, so the KL term drags it back toward a worse function.
+- **This revises E9.** `gap_1_K` growing did NOT mean the deep computation was
+  becoming inexpressible at depth 1; it grew because nothing was asking
+  depth-1 to be good. Recurrence buys optimisation, not expressivity.
+- **The dominant effect is data.** Doubling tokens: +0.2432 nats. Adding
+  loops: +0.0230. Data is 10.6x looping at comparable cost, and wins per
+  PFLOP too. Spend the remaining budget on tokens, not on K.
+- **Noise floor measured:** stack_k4 retrained from scratch, same seed, landed
+  0.0013 nats away (fp16 nondeterminism). Both effects above are far above it.
+
+## 9.6 First CE-anchored models in the project
 
 Every E9 run is plain next-token prediction, which closes the biggest hole in
 §8.7: E1–E8 produced no reference perplexity at all. Whatever E9 concludes,

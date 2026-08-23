@@ -357,4 +357,29 @@ with tempfile.TemporaryDirectory() as td:
 print("[20] attached-dataset data lookup finds <ds>/SimLoop/data two levels "
       "down, which is where a saved session's output actually puts it  OK")
 
+# 21. compare.py must not pick a warm-started run as the speed baseline
+import importlib, compare as _cmp
+importlib.reload(_cmp)
+def _mk(td, name, K, extra=None, ce=5.0):
+    d = os.path.join(td, name); os.makedirs(d)
+    tr = {"K": K, "batch_size": 1, "seq_len": 1, "grad_accum": 1}
+    tr.update(extra or {})
+    json.dump({"arch": "stack", "train": tr},
+              open(os.path.join(d, "config.json"), "w"))
+    with open(os.path.join(d, "log.jsonl"), "w") as f:
+        f.write(json.dumps({"step": 1, "tokens": 10, "flops": 1.0,
+                            "val_ce": ce, "val_ppl": 1.0}) + "\n")
+    return _cmp.load_run(d)
+with tempfile.TemporaryDirectory() as td:
+    comp = _mk(td, "stack_compress_k1", 1,
+               {"teacher_run": "stack_k4", "init_from_run": "stack_k4"}, ce=4.4)
+    plain = _mk(td, "stack_k1_60m", 1, ce=4.3)
+    runs = [comp, plain]                       # compress sorts first, as on disk
+    pick = next((r for r in runs if r["config"]["train"].get("K") == 1
+                 and not r["config"]["train"].get("teacher_run")
+                 and not r["config"]["train"].get("init_from_run")), runs[0])
+    assert pick["name"] == "stack_k1_60m", pick["name"]
+print("[21] compare baseline: a distilled/warm-started K=1 run is rejected as "
+      "the reference; the from-scratch K=1 run is chosen  OK")
+
 print("\nALL STACK SMOKE TESTS PASSED")

@@ -33,9 +33,22 @@ order they were found:
    K≈2**, is **actively harmful early in training**, and **loses on FLOPs**.
    The loops never become redundant; they become *more* load-bearing.
 
-3. **The non-result:** we did not find a method that makes many loops pay. The
+3. **Recurrence buys optimisation, not expressivity (E10).** Freezing the
+   saturated K=4 model and training it to reproduce its own depth-4
+   predictions with a *single* application works: the gap closes completely
+   and the student passes its teacher. So the deep computation was never
+   inexpressible at depth 1 — it was just never asked for. But the
+   budget-matched control (plain K=1 on the same 60M tokens) beats the
+   distilled student by **0.1315 nats**, so the distillation was a net drag.
+
+4. **The non-result:** we did not find a method that makes many loops pay. The
    saturation the task describes reproduced in our own setting, and none of
    our interventions moved it.
+
+**The number that puts all of this in perspective:** doubling the token budget
+is worth **+0.2432** nats; adding loops is worth **+0.0230**. Data is
+**10.6x** the effect of looping at comparable cost. Every loop-side result in
+this project is small next to simply training on more text.
 
 **A negative result with analysis is what this is, and it is reported as
 such.** No claim below is stronger than its evidence.
@@ -110,12 +123,25 @@ result rests on.
 Full validation split (1,539,584 tokens), single checkpoint evaluated at every
 loop depth `k`:
 
-| model | best k | CE | ppl | bpb |
-|---|---|---|---|---|
-| `stack_k1` (unlooped baseline) | 1 | 4.6284 | 102.35 | 1.6184 |
-| **`stack_k2`** | **2** | **4.6060** | **100.08** | **1.6106** |
-| `stack_k4` | 4 | 4.6072 | 100.21 | 1.6110 |
-| unigram reference | — | 7.5476 | 1896.10 | 2.6392 |
+| model | tokens | best k | CE | ppl | bpb |
+|---|---|---|---|---|---|
+| `stack_k1` (unlooped baseline) | 30M | 1 | 4.6284 | 102.35 | 1.6184 |
+| `stack_k2` | 30M | 2 | 4.6060 | 100.08 | 1.6106 |
+| `stack_k4` | 30M | 4 | 4.6072 | 100.21 | 1.6110 |
+| unigram reference | — | — | 7.5476 | 1896.10 | 2.6392 |
+
+At 60M tokens (validation subset, so not directly comparable to the rows
+above, which are full-val):
+
+| model | tokens | inference K | CE | ppl | bpb |
+|---|---|---|---|---|---|
+| **`stack_k1_60m`** | **60M** | **1** | **4.3328** | **76.16** | **1.5150** |
+| `stack_compress_k2` | 60M | 2 | 4.4370 | 84.52 | 1.5515 |
+| `stack_compress_k1` | 60M | 1 | 4.4643 | 86.86 | 1.5611 |
+
+**The best model in the project is currently unlooped**, because it saw twice
+the data. That is the honest state of the leaderboard and the reason the
+remaining budget goes to tokens.
 
 Loop-depth sweep of each checkpoint (CE at inference depth k):
 
@@ -149,6 +175,12 @@ our own setting.** It saturates by K≈2–4.
   CE(k=0) − CE(k=1) = 1.019 nats at K=4).
 - No local dissimilarity objective can force loop progress (E1–E8, three
   independent formulations, three distinct degenerate optima).
+- The depth-K computation **is** expressible at depth 1: given an explicit
+  target, one application reproduces what four were doing and passes the
+  teacher (E10). Recurrence here buys optimisation, not expressivity.
+- Distilling a frozen teacher into a shallower student is **worse than just
+  training the shallow model**: −0.1315 nats against a budget-matched control.
+- Token budget dominates loop count by ~10x at this scale.
 
 **Not claimed:**
 
@@ -158,6 +190,9 @@ our own setting.** It saturates by K≈2–4.
 - That any of this holds at 100M tokens, or at larger model scale. §6.
 - That the gain comes from *recurrence* rather than from *depth*. The
   FLOP-matched tied-vs-untied control (`stack_small_untied4`) has not run.
+- That E9's `gap_1_K` growth meant the deep computation was becoming
+  inexpressible at depth 1. **E10 refuted that reading of our own earlier
+  result**: the gap grew because nothing was asking depth-1 to be good.
 
 ---
 
@@ -1375,7 +1410,82 @@ application here, the same recipe applies wherever the K-vs-1 gap is larger.
    If it approaches 1.0 while CE stays behind, the student is matching the
    teacher's argmax but not its calibration.
 
-### Outcome
+### Outcome — compression works, and is still the wrong thing to do
 
-*Not yet run.* Requires `stack_k4` to exist; the trainer resolves it as a
-sibling run and exits with instructions if it does not.
+Run 2026-08-24, 30M tokens on top of `stack_k4`'s 30M (60M total). All figures
+on the shared 262k-token validation subset.
+
+| run | inference K | total tokens | val CE | ppl | bpb |
+|---|---|---|---|---|---|
+| `stack_k4` (the frozen teacher) | 4 | 30M | 4.5551 | 95.12 | 1.5928 |
+| `stack_compress_k1` | 1 | 60M | 4.4643 | 86.86 | 1.5611 |
+| `stack_compress_k2` | 2 | 60M | 4.4370 | 84.52 | 1.5515 |
+| **`stack_k1_60m`** (control) | **1** | **60M** | **4.3328** | **76.16** | **1.5150** |
+
+#### The compression itself succeeded
+
+The student had 0.5928 nats to close (teacher 5.1479 at k=1 vs 4.5551 at k=4).
+It closed all of it and passed the teacher by 0.0908 nats — **one application
+of the block now does more than four were doing**. Taken alone this reads as a
+clean win for the hypothesis.
+
+#### The control destroys it
+
+`stack_k1_60m` — the same architecture at K=1, plain cross-entropy, no
+teacher, same 60M tokens — reaches **4.3328**, beating the compressed student
+by **0.1315 nats (14.1% perplexity)** while burning **0.83x** the FLOPs.
+
+So the student did not surpass its teacher because distillation transferred
+anything. It surpassed it because it got another 30M tokens, and it would have
+surpassed it by *more* with no teacher at all. **The distillation term was a
+net drag of 0.13 nats.**
+
+The mechanism is plain in the numbers: the teacher is frozen at 4.5551 while
+the student sails past it. Distilling toward a target the student has already
+overtaken pulls it back toward a worse function. A frozen teacher is the right
+instrument for asking whether the depth-4 computation is *expressible* at
+depth 1 — it is — but it is the wrong training signal the moment the student
+outgrows it.
+
+#### Against the pre-registered predictions
+
+| # | prediction | outcome |
+|---|---|---|
+| 1 | a residual gap survives; depth-4 will not fully compress into depth-1 | **WRONG** — fully closed, and passed by 0.09 nats |
+| 2 | K=2 closes more of the gap than K=1 | **RIGHT** — 4.4370 vs 4.4643 |
+| 3 | pure distillation is capped by the teacher | untested (`ce_weight=0` not run) |
+| 4 | compressed beats the control by ≤0.02 nats, or ties | **WRONG, and in the worse direction** — it *loses* by 0.13 |
+| 5 | `teach_agree` plateaus below 1.0 | logged; not yet analysed |
+
+Prediction 1 being wrong is the interesting part, and it revises E9's reading.
+E9 inferred from `gap_1_K` growing that the deep computation was becoming
+*less* expressible at depth 1. That inference was wrong: the gap grows because
+nothing was *asking* depth-1 to be good, not because depth-1 is incapable.
+Given an explicit target, one application reproduces what four were doing.
+**Recurrence here buys optimisation, not expressivity.**
+
+#### `stack_compress_k2` is dominated
+
+At 4.4370 it is worse than the K=1 control *and* costs more at inference. It
+is beaten on both axes simultaneously and has no case.
+
+#### The result that dwarfs everything else in this project
+
+| intervention | Δ CE | FLOP cost |
+|---|---|---|
+| double the tokens (K=1, 30M → 60M) | **+0.2432** | 2.00x |
+| add loops (30M, K=1 → K=2) | +0.0230 | 1.14x |
+
+**Data is worth 10.6x what looping is worth**, at comparable cost, and per
+PFLOP tokens still win (0.128 vs 0.089 nats/PFLOP). Every loop-side effect
+measured in this project is small next to simply training on more text — which
+is the strongest practical argument against the whole direction, and the
+reason the remaining budget goes to tokens, not to K.
+
+#### Incidental: a noise floor
+
+`stack_k4` was retrained from scratch in this session (fresh Kaggle session,
+empty working dir) with the identical seed and data order, and landed at
+4.5551 against the earlier run's 4.5538 — **0.0013 nats of fp16
+nondeterminism**. That bounds the noise: E9's 0.0230-nat looping effect is
+~18x it, and E10's 0.1315-nat result ~100x. Neither is noise.

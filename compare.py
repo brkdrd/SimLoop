@@ -131,8 +131,17 @@ def main():
     # Speedups are quoted against the unlooped run; falling back to whatever
     # sorts first would silently change what every ratio in the table means.
     named = {r["name"]: r for r in runs}
+
+    def from_scratch_k1(r):
+        tc = r["config"].get("train", {})
+        # a distilled/warm-started run is not a baseline: it begins already
+        # trained, so every ratio against it is meaningless
+        return (tc.get("K") == 1 and not tc.get("teacher_run")
+                and not tc.get("init_from_run"))
+
     base = (named.get(args.baseline)
-            or next((r for r in runs if (r["config"].get("train", {}).get("K")) == 1),
+            or next((r for r in runs if from_scratch_k1(r)), None)
+            or next((r for r in runs if not r["config"].get("train", {}).get("teacher_run")),
                     runs[0]))
 
     lines = []
@@ -180,13 +189,19 @@ def main():
                 v = reach(r["vals"], th, xkey)
                 b = reach(base["vals"], th, xkey)
                 s = fmt(v, xkey).strip()
+                # a warm-started run is already under the threshold at its
+                # first eval; mark it so the number is not read as learning
+                if v is not None and r["vals"][0]["val_ce"] <= th:
+                    s += "*"
                 if v and b and r is not base:
                     s += f" ({b / v:.2f}x)"
                 cells.append(s)
             emit(f"| `{r['name']}` | " + " | ".join(cells) + " |")
         emit()
         emit(f"*(x) = speedup over `{base['name']}` at that threshold; "
-             f"higher is better.*")
+             f"higher is better. `*` = the run was already below this "
+             f"threshold at its first eval (inherited from a teacher), so the "
+             f"figure is its total budget, not a learning rate.*")
         emit()
 
     emit("## Loop redundancy over training")
