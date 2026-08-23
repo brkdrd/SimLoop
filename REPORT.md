@@ -1,6 +1,7 @@
 # SimLoop — looped transformers under a 10M-parameter / 100M-token budget
 
 **Part I — submission summary.** Part II is the full experiment log.
+**Русское резюме: [`REPORT.ru.md`](REPORT.ru.md)** — суть, финальная архитектура, аргументация и границы применимости.
 
 | deliverable | where |
 |---|---|

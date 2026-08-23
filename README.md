@@ -6,7 +6,7 @@ Looped (weight-tied) Qwen3-style transformers under a **≤10M parameter /
 **Checkpoint:** [`brkdrd/simloop`](https://huggingface.co/brkdrd/simloop) — 9,962,496 params, 60M training
 tokens, **validation perplexity 81.17 / 1.5374 bits-per-byte** on a held-out
 FineWeb split (unigram floor: 1896.10 / 2.6392).
-**Report:** [`REPORT.md`](REPORT.md).
+**Report:** [`REPORT.md`](REPORT.md) · **отчёт на русском:** [`REPORT.ru.md`](REPORT.ru.md)
 
 **Finding: a looped block's K-step computation is not irreducibly deep — it
 can be absorbed into a single application of the same weights.** Freezing a
@@ -80,7 +80,7 @@ python3 tests/smoke.py && python3 tests/smoke_stack.py
 | # | deliverable | status |
 |---|---|---|
 | 1 | repo with a training script and an evaluation script | `run_all.py` / `train_stack.py` / `eval_stack.py` / `compare.py` |
-| 2 | report: every experiment, final architecture, why it wins, scale argument | `REPORT.md` — Part I is the summary, Part II the full log |
+| 2 | report: every experiment, final architecture, why it wins, scale argument | `REPORT.md` — Part I summary, Part II full log · русское резюме: `REPORT.ru.md` |
 | 3 | best checkpoint on a public Hugging Face repo | **published: [brkdrd/simloop](https://huggingface.co/brkdrd/simloop)** (`upload_hf.py --auto --repo-id <user>/simloop`) |
 
 ```bash
