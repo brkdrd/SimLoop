@@ -1,8 +1,21 @@
 # SimLoop
 
-Looped (weight-tied) Qwen3-style transformers under a ≤10M parameter /
-≤100M token budget on FineWeb. See `CLAUDE.md` for the task constraints and
-design rationale, `REPORT.md` for every experiment including the failed ones.
+Looped (weight-tied) Qwen3-style transformers under a **≤10M parameter /
+≤100M token** budget on FineWeb.
+
+**Finding: a looped block's K-step computation is not irreducibly deep — it
+can be absorbed into a single application of the same weights.** Freezing a
+saturated K=4 model and training it to reproduce its own depth-4 predictions
+with **one** application closes the entire 0.5928-nat gap, and the student
+ends past its teacher. Recurrence here buys *optimisation*, not
+*expressivity* — which is a mechanism for the saturation that looped models
+are known to hit.
+
+The honest counterweight, kept in the report: as a training *recipe* this
+loses to simply training the shallow model on the same budget. See
+[`REPORT.md`](REPORT.md) — §0 summary, §3b the finding, §6 the scale argument,
+§9 what further testing would settle. Part II is every experiment run,
+including the failures.
 
 Two lines of work live here:
 

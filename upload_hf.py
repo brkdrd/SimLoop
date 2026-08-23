@@ -20,6 +20,7 @@ If eval_results.json is missing the card says so instead of inventing numbers.
 """
 
 import argparse
+import glob
 import json
 import math
 import os
@@ -142,9 +143,54 @@ def results_table(ev, bpt_note=True):
     return head + body + refs, verdict
 
 
+def find_best_run(work=None):
+    """Pick the run with the lowest final validation CE.
+
+    Searches this session's out/ and any attached Kaggle dataset, so it works
+    whether the checkpoints are still live or were saved as a dataset."""
+    roots = []
+    for w in ([work] if work else []) + ["/kaggle/working", os.path.dirname(
+            os.path.abspath(__file__)), "."]:
+        roots.append(os.path.join(w, "out", "*"))
+    for depth in ("*", "*/*"):
+        roots.append(os.path.join("/kaggle/input", depth, "out", "*"))
+
+    best, seen = None, set()
+    for pat in roots:
+        for d in sorted(glob.glob(pat)):
+            if not os.path.isdir(d) or os.path.realpath(d) in seen:
+                continue
+            seen.add(os.path.realpath(d))
+            log = os.path.join(d, "log.jsonl")
+            ck = next((os.path.join(d, n) for n in
+                       ("best.pt", "final.pt", "latest.pt")
+                       if os.path.exists(os.path.join(d, n))), None)
+            if not (os.path.exists(log) and ck):
+                continue
+            ce = None
+            with open(log) as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if "val_ce" in r:
+                        ce = r["val_ce"] if ce is None else min(ce, r["val_ce"])
+            if ce is None:
+                continue
+            print(f"  {os.path.basename(d):28s} best val CE {ce:.4f}   {ck}")
+            if best is None or ce < best[0]:
+                best = (ce, ck, os.path.basename(d))
+    return best
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--ckpt", default=None)
+    ap.add_argument("--auto", action="store_true",
+                    help="find the lowest-val-CE run automatically")
+    ap.add_argument("--work-dir", default=None,
+                    help="where out/ lives (default: /kaggle/working, then the repo)")
     ap.add_argument("--repo-id", required=True, help="e.g. username/simloop")
     ap.add_argument("--name", default=None, help="title for the model card")
     ap.add_argument("--private", action="store_true",
@@ -155,6 +201,16 @@ def main():
     args = ap.parse_args()
 
     repo = os.path.dirname(os.path.abspath(__file__))
+    if args.auto or not args.ckpt:
+        print("scanning for trained runs:")
+        found = find_best_run(args.work_dir)
+        if not found:
+            raise SystemExit(
+                "no run with a checkpoint and a val record found. Train "
+                "something first, or pass --ckpt explicitly.")
+        ce, args.ckpt, run = found
+        print(f"\n-> publishing '{run}' (val CE {ce:.4f}); "
+              f"override with --ckpt if you want a different one\n")
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     if ck.get("arch") != "stack":
         raise SystemExit(f"{args.ckpt}: only arch=stack checkpoints are packaged")
@@ -250,7 +306,8 @@ def main():
         print("\n--dry-run: nothing uploaded.")
         return
     from huggingface_hub import HfApi
-    api = HfApi()
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    api = HfApi(token=token) if token else HfApi()
     api.create_repo(args.repo_id, repo_type="model", exist_ok=True,
                     private=args.private)
     api.upload_folder(folder_path=stage, repo_id=args.repo_id, repo_type="model")

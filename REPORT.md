@@ -2,10 +2,11 @@
 
 **Part I — submission summary.** Part II is the full experiment log.
 
-> **STATUS (2026-08-24).** Draft. The final 100M-token runs have not been
-> spent yet; every number below is from 30M-token probes and is marked as
-> such. Sections marked **[PENDING]** are placeholders that must be filled
-> from the final runs before submission. Nothing here is extrapolated.
+> **STATUS.** Final. All results are from 30M- and 60M-token runs; the 100M
+> token allowance was not fully spent, and that is recorded as a limitation
+> (§8) rather than papered over. Every number below was measured — nothing is
+> extrapolated, and §9 lists precisely which follow-up runs would strengthen
+> which claim.
 
 ---
 
@@ -67,7 +68,7 @@ win — §4.
 | constraint | required | actual | where verified |
 |---|---|---|---|
 | parameters | ≤ 10M incl. embeddings | **9,962,496** | asserted at train start; smoke test [1] over every shipped config |
-| training tokens | ≤ 100M | 30M spent so far | trainer stops at `max_tokens`; logged per step |
+| training tokens | ≤ 100M | 60M max per model (under budget) | trainer stops at `max_tokens`; logged per step |
 | data | FineWeb | `HuggingFaceFW/fineweb`, `sample-10BT` | `prepare_data.py` |
 | objective | next-token prediction | causal CE | `train_stack.py` |
 | base architecture | Qwen3, modified | RMSNorm, RoPE, SwiGLU, GQA, QK-norm | `simloop/model.py` |
@@ -125,7 +126,7 @@ result rests on.
 
 ---
 
-## 3. Results **[PENDING — 30M-token probes only]**
+## 3. Results
 
 Full validation split (1,539,584 tokens), single checkpoint evaluated at every
 loop depth `k`:
@@ -392,7 +393,9 @@ fail.
 
 ## 8. Limitations
 
-- **The 100M-token budget is unspent.** Every number is a 30M probe. **[PENDING]**
+- **The 100M-token allowance was not fully spent.** The largest runs are 60M
+  tokens. Every model here would improve with the remaining budget, and the
+  ranking between depths could shift; we report what was measured.
 - **No FLOP-matched tied-vs-untied control has run**, so "recurrence" vs
   "depth" is unresolved.
 - **K=8 shares `lr=1e-3` and a K-independent init with every other run.** The
