@@ -902,6 +902,115 @@ k=0 CE row are the detectors.
 5. **`stack_k4_distill0` degenerates to a near-identity loop** (`rel_step` → 0,
    CE(0) ≈ CE(4)), while `stack_k4_distill` does not.
 
-## Outcome
+## Outcome (K=1/2/4 complete; K=8 and the variants pending)
 
-*Not yet run.*
+Run 2026-08-24 on a Kaggle T4, fp16, 30M-token probes. **These are the first
+CE-anchored models in the project** — §8.7's largest hole is closed. All three
+are real language models, far below the unigram floor of 7.5476 nats.
+
+### Headline: the hypothesis does not hold
+
+| | K=1 | K=2 | K=4 |
+|---|---|---|---|
+| final val CE (262k subset) | 4.5760 | **4.5530** | 4.5538 |
+| full-val CE at best k | 4.6284 | **4.6060** | 4.6072 |
+| full-val ppl / bpb | 102.35 / 1.6184 | **100.08 / 1.6106** | 100.21 / 1.6110 |
+| best k | 1 | 2 | 4 |
+| PFLOPs | 1.900 | 2.155 | 2.667 |
+| wall-clock | 461s | 529s | 659s |
+
+K=2 beats K=1 by **0.023 nats** for 1.13x the FLOPs. K=4 buys **-0.0009 nats**
+over K=2 for a further 1.24x. Looping is, at this scale and budget,
+approximately free of benefit and definitely not free of cost.
+
+### Prediction 1 — REFUTED, and refuted in the opposite direction
+
+The premise was that looping helps *while the layer is still weak*. It does
+the reverse: **K=1 leads early, and higher K is monotonically worse the
+earlier you look.**
+
+| tokens (M) | 2.46 | 4.92 | 7.37 | 9.83 | ... | 30.02 |
+|---|---|---|---|---|---|---|
+| K=1 | **6.2729** | **5.7245** | **5.4445** | 5.2533 | | 4.5760 |
+| K=2 | 6.2895 | 5.7468 | 5.4553 | **5.2470** | | **4.5530** |
+| K=4 | 6.3544 | 5.7835 | 5.4900 | — | | 4.5538 |
+
+K=2 does not overtake K=1 until ~9.8M tokens; K=4 is still behind K=1 at
+7.4M. The extra applications are a **liability during exactly the phase the
+hypothesis said they would help**, and only become a (marginal) asset once the
+layer is already competent.
+
+**Mechanism, measured.** An untrained looped block does not give the layer
+more attempts at the answer; it compounds whatever the near-random map does.
+The early transient degrades monotonically in K:
+
+| at step 21 | K=1 | K=2 | K=4 | K=8 |
+|---|---|---|---|---|
+| std_ratio (1.0 healthy, <0.05 collapsed) | 0.1886 | 0.1230 | 0.0727 | **0.0365** |
+| deepest state_norm at step 41 | 5.00 | 8.10 | 23.23 | **57.55** |
+
+K=8 is in near-total batch collapse at step 21 with a residual stream norm of
+57. Every run recovers, but the deeper ones spend their early budget climbing
+out of a hole the shallow one never falls into.
+
+### Prediction 3 — REFUTED. The loops do not become redundant; they become MORE load-bearing
+
+`gap_1_K` (what all the extra applications still buy, in nats) grows
+monotonically throughout training, in both looped runs:
+
+| tokens (M) | 2.46 | 7.37 | 12.29 | 19.66 | 27.03 | 30.02 |
+|---|---|---|---|---|---|---|
+| K=2 | 0.0446 | 0.0690 | 0.1175 | 0.1596 | 0.1786 | **0.1873** (4.2x) |
+| K=4 | 0.1268 | 0.2671 | — | — | 0.5753 | **0.5930** (4.7x) |
+
+**This kills idea 1's follow-on.** The model does not learn to do in one
+application what it needed several for; it learns to *spread* the computation
+across the applications and depends on them more as it improves. There is
+nothing to drop. `stack_k4_autodrop` and `stack_k4_anneal` are therefore
+predicted to lose CE when they cut K, and `stack_k4_distill` will be fighting
+the model's own learned use of depth rather than accelerating it.
+
+The **k=0 control rules out the trivial reading**: this is not a loop that
+learned the identity. For K=4, CE(0) - CE(1) = **1.019 nats** and rel_step at
+k=1 is 0.50. The block does substantial work; the later applications do real,
+non-redundant additional work.
+
+### Prediction 2 — CONFIRMED. Per FLOP, the baseline wins everywhere
+
+Tokens-to-target and the FLOPs to get there, K=2 against K=1:
+
+| target CE | 6.00 | 5.50 | 5.00 | 4.70 | 4.60 | 4.58 |
+|---|---|---|---|---|---|---|
+| speedup per token | 0.98x | 0.98x | 1.03x | 1.05x | 1.07x | 1.10x |
+| efficiency per FLOP | 0.86x | 0.87x | 0.91x | 0.92x | 0.95x | **0.97x** |
+
+The per-token advantage never reaches the 1.13x it would need to break even on
+compute. It is *rising* — 0.86x to 0.97x — so a longer run might cross over,
+which is the one open door left for the idea and the reason to spend the full
+100M budget on `stack_k1` vs `stack_k2`.
+
+### Prediction 4 — CONFIRMED. Saturation sits between K=2 and K=4
+
+K=4 is not better than K=2 (-0.0009 nats for 1.24x the compute). And every
+model's optimum k is **exactly its training K**, with a clean U on either
+side — no free extrapolation to deeper inference:
+
+| k | 0 | 1 | 2 | 3 | 4 | 5 | 8 | 12 |
+|---|---|---|---|---|---|---|---|---|
+| `stack_k1` | 5.4973 | **4.6284** | 4.8049 | 5.0987 | 5.3796 | 5.6316 | 6.2502 | 6.8393 |
+| `stack_k2` | 5.7908 | 4.7876 | **4.6060** | 4.6752 | 4.8221 | 4.9940 | 5.4954 | 6.0350 |
+| `stack_k4` | 6.1446 | 5.1792 | 4.7810 | 4.6401 | **4.6072** | 4.6307 | 4.8455 | 5.2062 |
+
+This is the saturation curve §6 set out to defeat, now measured in our own
+setting for the first time — and it saturates by K≈2–4 at 10M params / 30M
+tokens.
+
+### Caveat that bounds the K=8 conclusion
+
+All runs share `lr=1e-3` and a K-independent init, by design (§Two confounds),
+so that K is the only difference. But the transient table above shows the
+shared setting is *not* neutral across K: it is progressively harsher the
+deeper the effective network. K=8's result will therefore be a lower bound on
+what K=8 can do, not a verdict on it. Separating "looping hurts" from
+"looping needs a smaller LR / depth-scaled init" needs an LR sweep at fixed K,
+which has not been run.

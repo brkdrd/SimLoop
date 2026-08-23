@@ -331,7 +331,37 @@ val split as E1–E8. `train_stack.py` / `eval_stack.py` / `compare.py`;
   and one layer application is 8.5 — K=4 costs just 1.40x K=1. That ratio
   moves toward K at larger d_model, so it is a scale caveat, not a free lunch.
 
-## 9.4 First CE-anchored models in the project
+## 9.4 Result (2026-08-24, K=1/2/4 at 30M tokens; K=8 pending)
+
+**The hypothesis in §9.1 is refuted so far, in the opposite direction.**
+Detail and tables in REPORT.md; the load-bearing facts:
+
+- **Looping hurts early and helps marginally late.** K=1 leads until ~9.8M
+  tokens; higher K is monotonically worse the earlier you look. Final CE
+  4.5760 / 4.5530 / 4.5538 for K=1/2/4 — K=2 buys 0.023 nats for 1.13x FLOPs,
+  K=4 buys nothing over K=2 for a further 1.24x.
+- **Mechanism: the early transient degrades monotonically in K.** std_ratio at
+  step 21 is 0.189 / 0.123 / 0.073 / 0.037 for K=1/2/4/8, with the deepest
+  state_norm reaching 57 at K=8. An untrained looped block compounds a
+  near-random map rather than giving the layer more attempts.
+- **The loops never become redundant — they become MORE load-bearing.**
+  `gap_1_K` grows monotonically, 4.2x for K=2 and 4.7x for K=4 over the run.
+  There is nothing to drop, so auto_drop/anneal should lose CE and the
+  distillation idea would be fighting the model's learned use of depth.
+- **Not the trivial identity loop:** CE(k=0) - CE(k=1) = 1.019 nats at K=4.
+  The k=0 control earned its place.
+- **Saturation is real and sits at K≈2-4** at this scale. Every model's best
+  k is exactly its training K, with a U-shape either side.
+
+Caveat: shared lr=1e-3 and K-independent init are progressively harsher at
+larger K, so K=8 gets a lower bound, not a verdict. An LR sweep at fixed K is
+the missing control.
+
+The one open door: the per-FLOP efficiency of K=2 vs K=1 rises through the run
+(0.86x -> 0.97x) without crossing 1.0. Running that pair at the full 100M
+budget is the cheapest way to find out whether it ever does.
+
+## 9.5 First CE-anchored models in the project
 
 Every E9 run is plain next-token prediction, which closes the biggest hole in
 §8.7: E1–E8 produced no reference perplexity at all. Whatever E9 concludes,
