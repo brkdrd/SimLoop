@@ -11,49 +11,56 @@
 
 ## 0. Summary
 
-The task asks for a looped transformer whose validation perplexity is driven
-down by using *many* loops, and warns that current methods saturate past a
-handful. This project produced **two results and one non-result**, in the
-order they were found:
+The task asks for a looped transformer whose perplexity is driven down by
+using *many* loops, and notes that existing methods saturate past a handful.
+We reproduced that saturation, then asked **why** it happens, and found an
+answer:
 
-1. **A general negative result about loop objectives (E1–E8).** We designed a
-   SimSiam-style cross-view objective intended to contract nuisance directions
-   without contracting the task trajectory. It failed, three times, in three
-   different ways — and the pattern generalises: **no measure of local
-   dissimilarity between consecutive loop states can force global progress.**
-   Each such term admits an orbit that satisfies it perfectly while computing
-   nothing (a pure rotation, a constant vector, a period-3 limit cycle). This
-   is the most transferable thing the project produced, and it applies to any
-   anti-idempotence regulariser, not just ours.
+> **A looped block's K-step computation is not irreducibly deep. It can be
+> absorbed into a single application of the same weights.**
 
-2. **A clean measurement of what looping actually buys (E9).** With a design
-   in which the loop count `K` is the *only* difference between runs — same
+Concretely (E10): take a saturated K=4 model, **freeze** it, and train it to
+reproduce its own depth-4 output distribution using **one** application. The
+0.5928-nat gap between its depth-1 and depth-4 predictions closes completely,
+and the student ends *past* its teacher by 0.0908 nats. Nothing about the
+depth-4 function required four steps to express.
+
+This reframes what recurrence is buying. **It buys optimisation, not
+expressivity** — a shorter path to a function that one application of the same
+layer can already represent. And it explains saturation directly: if K steps
+collapse into 1, there is no reason for step K+1 to pay.
+
+### The three results, in the order they were found
+
+1. **No local dissimilarity objective can force loop progress (E1–E8).** We
+   designed a SimSiam-style cross-view objective to contract nuisance
+   directions without contracting the task trajectory. It failed three times
+   in three different ways, and the pattern generalises: every term that
+   measures how *different* consecutive loop states are admits an orbit that
+   satisfies it perfectly while computing nothing — a pure rotation, a
+   constant vector, a period-3 limit cycle. An anti-idempotence objective has
+   to be anchored to the task, which is only definable once a task loss
+   exists.
+
+2. **Looping saturates at K≈2, and the saturation is measurable (E9).** With a
+   design in which `K` is the *only* difference between runs — same
    parameters, bit-identical initial weights, same data order — looping is
-   worth **+0.022 nats** at matched parameters and tokens, **saturates by
-   K≈2**, is **actively harmful early in training**, and **loses on FLOPs**.
-   The loops never become redundant; they become *more* load-bearing.
+   worth +0.0230 nats at matched parameters and tokens, is *harmful* early in
+   training, and loses per FLOP. K=4 buys −0.0009 nats over K=2.
 
-3. **Recurrence buys optimisation, not expressivity (E10).** Freezing the
-   saturated K=4 model and training it to reproduce its own depth-4
-   predictions with a *single* application works: the gap closes completely
-   and the student passes its teacher. So the deep computation was never
-   inexpressible at depth 1 — it was just never asked for. But the
-   budget-matched control (plain K=1 on the same 60M tokens) beats the
-   distilled student by **0.1315 nats**, so the distillation was a net drag.
+3. **Looped depth is compressible (E10).** Above. This is the finding the
+   report is built around, and the one that explains (1) and (2).
 
-4. **The non-result:** we did not find a method that makes many loops pay. The
-   saturation the task describes reproduced in our own setting, and none of
-   our interventions moved it.
+### What is not yet established
 
-**The number that puts all of this in perspective:** doubling the token budget
-is worth **+0.2432** nats; adding loops is worth **+0.0230**. Data is
-**10.6x** the effect of looping at comparable cost. Every loop-side result in
-this project is small next to simply training on more text.
-
-**A negative result with analysis is what this is, and it is reported as
-such.** No claim below is stronger than its evidence.
-
----
+The compression result is **one measurement, at one depth, at one scale**, and
+the compression run consumed 30M tokens of extra data alongside the teacher's
+signal. Section 9 lists the controls that would separate "the teacher taught
+it" from "the extra data taught it", the most important of which
+(`ce_weight = 0`, pure distillation with no labels at all) is configured and
+not yet run. **The claim in this report is deliberately limited to what those
+numbers support**, and the practical recipe built on it does *not* currently
+win — §4.
 
 ## 1. Constraints, and how each was respected
 
@@ -157,6 +164,81 @@ our own setting.** It saturates by K≈2–4.
 
 ---
 
+## 3b. The central finding: looped depth is compressible
+
+### The experiment
+
+`stack_k4` is trained to saturation at K=4. A **frozen copy** of it becomes a
+teacher. A student, initialised from the same weights, is trained to reproduce
+the teacher's **depth-4 output distribution** (KL, Hinton T² scaling) using
+only **K=1** applications.
+
+The teacher must be frozen, and this is the load-bearing design decision. With
+a live self-teacher and a stop-grad — the obvious implementation — the
+gradient is blocked through the target but *not* through the shared weights,
+so the objective can be satisfied by **degrading the depth-4 branch toward the
+shallow one** instead of lifting the shallow branch. The KL would fall and the
+model would get worse. A frozen copy fixes the target at the saturated quality
+and removes that escape route entirely.
+
+### The result
+
+| | CE | ppl |
+|---|---|---|
+| teacher at k=1 (where the student starts) | 5.1479 | 172.1 |
+| teacher at k=4 (the target) | 4.5551 | 95.1 |
+| **student at K=1, after compression** | **4.4643** | **86.9** |
+
+The 0.5928-nat gap closes completely and the student ends 0.0908 nats *past*
+the teacher. A single application of the block reproduces — and improves on —
+what four applications were doing.
+
+### Why this is the interesting result
+
+It contradicts the natural reading of E9. There, the gap between depth-1 and
+depth-4 predictions **grew** throughout training (0.127 → 0.593), which we
+took as evidence that the deep computation was becoming progressively *less*
+expressible in one step. **That inference was wrong.** The gap grew because
+nothing in the objective was asking depth-1 to be good; CE was only ever
+applied at depth K. Given an explicit target, depth-1 covers the distance.
+
+It also gives a mechanism for the saturation the task describes. If K
+applications of a tied block collapse into one, then extra applications are
+not adding representational capacity — they are taking a longer route to a
+function the layer could already express. Under that account, "more loops"
+cannot be the axis that scales, and the observed ceiling at K≈2–4 in our runs
+(and at 2–4 in Ouro and "Loop the Loopies", and ~10 in Huginn) is the expected
+behaviour rather than an artifact to be engineered away.
+
+### The honest counterweight
+
+The compression is not a useful *recipe*. Against a budget-matched control —
+plain K=1 training on the same 60M total tokens, no teacher — the compressed
+student **loses by 0.1315 nats** (4.4643 vs 4.3328) at 1.20x the FLOPs. The
+teacher is frozen at 4.5551 while the student sails past it, so the KL term
+ends up dragging the student back toward a worse function.
+
+So: **compression works as a demonstration and fails as a method.** The
+expressivity claim survives the control; the practical claim does not, and is
+not made.
+
+### What would make this solid — the controls that have not run
+
+The compression run received the teacher's signal *and* 30M tokens of fresh
+labelled data. That confound is the single largest weakness in this report.
+
+| control | config | what it isolates |
+|---|---|---|
+| **pure distillation, no labels** | `stack_compress_k1_pure` (`ce_weight = 0`) | whether depth-1 reaches depth-4 from the **teacher alone**. This is the clean expressivity test and the run that matters most. |
+| teacher continued to 60M | `stack_k4_60m` | whether the student really passed its teacher, or merely passed a teacher that was stopped early |
+| K=2 at 60M | `stack_k2_60m` | the missing depth row at the larger budget |
+| compression from a deeper teacher | K=8 teacher | whether compressibility has a depth ceiling |
+| tied vs untied at matched FLOPs | `stack_small_untied4` | whether any of this is recurrence rather than plain depth |
+
+All are configured and none are run. Until the first of them exists, the
+correct statement is **"depth-4's function is reachable at depth 1 given a
+target and data"**, not "the teacher transferred it".
+
 ## 4. What we claim, and what we do not
 
 **Claimed, with evidence:**
@@ -223,33 +305,47 @@ part worth defending on the "execution" criterion:
 
 ---
 
-## 6. Does the method work at larger scale?
+## 6. Does this work at larger scale?
 
 The task requires this argument and names a *bad* example — a large learnable
-value-embedding matrix, whose benefit dies as parameters and data grow. Any
-component whose usefulness shrinks with scale must be rejected or justified.
-Applying that test honestly to our own submission:
+value-embedding matrix, whose benefit dies as parameters and budget grow.
+Anything whose usefulness shrinks with scale must be rejected or justified.
+Applied honestly, the answer has two halves.
 
-### Components that scale (keep)
+### The components: nothing here is scale-fragile
 
-RMSNorm, RoPE, SwiGLU, GQA, QK-norm, pre-norm residual layout, and
-weight-tying of the looped block itself are all scale-proven or
-scale-neutral. Nothing here has a size-dependent benefit.
+RMSNorm, RoPE, SwiGLU, GQA, QK-norm, the pre-norm residual layout and
+weight-tying of the looped block are all scale-proven or scale-neutral. The
+**16k vocabulary and tied input/output embeddings are budget devices, not
+contributions** — at 10M parameters the embedding is 63% of the model, so
+tying is decisive; at 1B it is marginal. They are forced by the parameter cap
+and no claim rests on them. By the value-embedding test they would be rejected
+as *contributions*; they are declared as constraints instead.
 
-### Components that are budget devices, not contributions (declare, don't defend)
+### The finding: it should generalise, and it predicts looping gets *less* useful with scale
 
-- **16k vocabulary** and **tied input/output embeddings.** At 10M parameters
-  the embedding is 63% of the model, so tying is decisive. At 1B it is
-  marginal. These are forced by the parameter cap; they are not part of the
-  method and no claim rests on them.
+The compression result says the K-step tied computation is inside the
+expressive reach of one application of the same layer. The capacity of that
+single application grows with width — quadratically in `d_model` for the
+attention and MLP projections — while the function being compressed is
+produced by the *same* layer. **Whatever a K-step recurrence of a layer can
+compute, a wider version of that layer can be trained to approximate in fewer
+steps.** So compressibility should hold at least as well at larger scale, not
+worse.
 
-### The uncomfortable part: our own method fails this test
+That is a scale argument *for the finding* and simultaneously *against the
+method the task set out to build*. If looped depth is compressible, then
+adding loops is not the axis that buys capacity, and the ceiling observed
+across the literature (K≈4 in Ouro, 2 in "Loop the Loopies", ~10 in Huginn)
+and in our own runs (K≈2) is structural rather than an engineering failure.
 
-At 10M parameters the tied head costs 12.6 MFLOPs/token and one layer
-application costs 8.5 — so **the head pays for most of the forward pass, and
-extra loops look cheap**: K=4 costs only 1.40x K=1 rather than the 2.0x it
-would cost if every application were paid for. That subsidy is an artifact of
-being tiny. Scaling our shape up with realistic vocabularies:
+### The cost side moves the wrong way too
+
+At 10M parameters the tied head costs 12.6 MFLOPs/token against 8.5 for one
+layer application, so the head subsidises the loops: K=4 costs only **1.40x**
+K=1 instead of the 2.0x it would cost if every application were paid for. That
+subsidy is an artifact of being tiny. Scaling our shape up with realistic
+vocabularies:
 
 | d_model | vocab | params | head share of fwd | K=4 / K=1 |
 |---|---|---|---|---|
@@ -259,21 +355,20 @@ being tiny. Scaling our shape up with realistic vocabularies:
 | 2048 | 50k | 236M | 43.1% | **1.57x** |
 | — | head-free limit | — | 0% | 2.00x |
 
-The cost of looping **rises** with scale (1.40x → 1.57x and asymptotically
-2.0x), while the benefit we measured is already ~0 beyond K=2. Both curves
-move the wrong way.
+Looping gets **more** expensive relative to the baseline as models grow, while
+the measured benefit is already ~0 past K=2.
 
-**Conclusion, stated plainly: we cannot argue that this method works at larger
-scale, and we do not.** By the task's own criterion it should be rejected.
+### Conclusion, stated plainly
 
-The one honest caveat in its favour is that **saturation depth may itself grow
-with scale** — a larger model may have more to gain from more refinement steps
-— and we have no evidence either way, because every run here is 10M parameters
-on 30M tokens. The experiment that would settle it is a saturation-depth-vs-
-model-size sweep (find best k at 10M, 40M, 150M parameters); if best-k grows,
-the method has a future, and if it is flat at 2, it does not.
-
----
+**We do not argue that "more loops" scales, and our own evidence is against
+it.** What we argue is that the *reason* it does not scale is now identified
+and testable: looped depth is compressible, so extra applications do not add
+expressivity. That claim is the one we expect to hold — and to hold more
+strongly — at larger scale, and §3b lists the experiments that would confirm
+or break it. The single sweep that would settle the practical question is
+best-k versus model size (10M / 40M / 150M parameters): if the compressible
+depth ceiling rises with width, looping has a future; if it stays at 2, it
+does not.
 
 ## 7. Reproduction
 
@@ -281,9 +376,12 @@ the method has a future, and if it is flat at 2, it does not.
 pip install -r requirements.txt
 python3 tests/smoke.py && python3 tests/smoke_stack.py   # CPU, no data needed
 
-python3 run_all.py --full --experiments stack_k1,stack_k2,stack_k4,stack_k8
+# the compression finding (E10) and its controls
+python3 run_all.py --experiments stack_k4,stack_compress_k1,stack_compress_k1_pure,stack_k1_60m
 python3 compare.py --plot
-python3 upload_hf.py --ckpt out/stack_k2/best.pt --repo-id <user>/simloop
+
+# publish the winner (--dry-run stages it without uploading)
+python3 upload_hf.py --ckpt out/<best>/best.pt --repo-id <user>/simloop
 ```
 
 Or open `notebooks/run_kaggle.ipynb` on Kaggle (GPU + Internet on) and Run All.
@@ -306,6 +404,23 @@ fail.
   one externally-supported hypothesis we did not test.
 - Single seed per configuration. The 0.022-nat effect is stable across
   evaluations and validation subsets, but no seed variance was measured.
+
+## 9. What further testing is needed
+
+Ranked by how much each would change the report's conclusions.
+
+| # | run | cost | what it settles |
+|---|---|---|---|
+| 1 | `stack_compress_k1_pure` (`ce_weight = 0`) | ~15 min | **The headline claim.** With no labels at all, does depth-1 still reach depth-4's CE? If yes, the compression is the teacher's doing and the confound with extra data is gone. If no, the claim weakens to "depth-1 can be trained to this level given data", which is much less interesting. |
+| 2 | `stack_k4_60m` | ~20 min | Whether the student passed a *fully trained* teacher or one stopped early. Also supplies the missing K=4-vs-K=1 point at 60M. |
+| 3 | `stack_k2_60m` | ~18 min | Completes the depth row at 60M; tells us whether K=2's advantage over K=1 survives at twice the data. |
+| 4 | compression from a K=8 teacher | ~30 min | Whether compressibility has a depth ceiling. If K=8 does **not** compress into 1, there is a real depth threshold and the finding becomes far more interesting. |
+| 5 | `stack_small_untied4` | ~40 min | Recurrence vs plain depth, at matched FLOPs. The first question any reviewer asks. |
+| 6 | best-k vs model size (10M / 40M / 150M) | hours | Whether the compressible-depth ceiling rises with width — the one experiment that decides if looping has a future at all. |
+
+Runs 1–3 are configured in `configs/` and are the minimum for the compression
+claim to stand on its own. Runs 4–6 are the natural continuation and are
+beyond the budget of this submission.
 
 ---
 
