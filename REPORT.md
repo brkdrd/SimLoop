@@ -10,6 +10,34 @@
 
 ---
 
+## Contents
+
+**Part I — submission**
+
+- [0. Summary](#0-summary)
+- [1. Constraints, and how each was respected](#1-constraints-and-how-each-was-respected)
+- [2. Final architecture](#2-final-architecture)
+- [3. Results](#3-results)
+- [3b. The central finding: looped depth is compressible](#3b-the-central-finding-looped-depth-is-compressible)
+- [4. What we claim, and what we do not](#4-what-we-claim-and-what-we-do-not)
+- [5. Why this design, and what it was built to make measurable](#5-why-this-design-and-what-it-was-built-to-make-measurable)
+- [6. Does this work at larger scale?](#6-does-this-work-at-larger-scale)
+- [7. Reproduction](#7-reproduction)
+- [8. Limitations](#8-limitations)
+- [9. What further testing is needed](#9-what-further-testing-is-needed)
+
+**Part II — every experiment, including the failures**
+
+- [E1: `phase1_ssl` — pure loop-consistency pretraining](#e1-phase1ssl-pure-loop-consistency-pretraining)
+- [E2: `phase1b_vicreg` — consistency + VICReg + progress hinge](#e2-phase1bvicreg-consistency-vicreg-progress-hinge)
+- [E4: `phase1d_loopce` — consistency + maximized loop cross-entropy](#e4-phase1dloopce-consistency-maximized-loop-cross-entropy)
+- [E5: `phase1e_sched` — depth-scheduled repulsion vs consistency](#e5-phase1esched-depth-scheduled-repulsion-vs-consistency)
+- [E6: `phase1f_guarded` — the scheduled design, with the guard that works](#e6-phase1fguarded-the-scheduled-design-with-the-guard-that-works)
+- [E7: `phase2_allsteps` — full-trajectory gradients, crossover-controlled schedule](#e7-phase2allsteps-full-trajectory-gradients-crossover-controlled-schedule)
+- [E8: `phase2_inputaug` — augmentation at the input, deterministic loop](#e8-phase2inputaug-augmentation-at-the-input-deterministic-loop)
+- [E9: `stack_k*` — is a looped layer a TRAINING ACCELERATOR?](#e9-stackk-is-a-looped-layer-a-training-accelerator)
+- [E10: `stack_compress_*` — can one application do what four were doing?](#e10-stackcompress-can-one-application-do-what-four-were-doing)
+
 ## 0. Summary
 
 The task asks for a looped transformer whose perplexity is driven down by
@@ -60,7 +88,7 @@ signal. Section 9 lists the controls that would separate "the teacher taught
 it" from "the extra data taught it", the most important of which
 (`ce_weight = 0`, pure distillation with no labels at all) is configured and
 not yet run. **The claim in this report is deliberately limited to what those
-numbers support**, and the practical recipe built on it does *not* currently
+numbers support**, and the practical recipe built on it does *not*
 win — §4.
 
 ## 1. Constraints, and how each was respected
@@ -113,10 +141,41 @@ tokens
 | normalisation | pre-RMSNorm, ε = 1e-6 |
 | context | 512 |
 | dropout | 0.0 |
-| **K** | **2** *(the depth that wins at 30M tokens; to be re-confirmed at 100M)* |
+| **K (loop count)** | a **runtime knob, not a trained constant** — see below |
 
-`d_mlp = 720` is not a style choice: it is the largest value for which three
-parameter blocks plus a tied 16k embedding fit under 10M.
+**K is not part of the architecture.** The looped block is weight-tied, so a
+single checkpoint runs at any depth; §3 gives cross-entropy versus `k` for
+every model trained. What *is* fixed, and what "the final architecture" means
+here, is the three-block arrangement above.
+
+### Why this form
+
+- **Three parameter blocks is the minimum that makes the question well-posed.**
+  A looped block needs a real encoder before it and a real readout after it;
+  with the loop wired straight to the tied embedding (the phase-1 design in
+  `simloop/model.py`) the loop's output space is pinned to the embedding
+  space, which is one of the things that made E1–E8 hard to interpret.
+- **`d_mlp = 720` is not a style choice**: it is the largest value for which
+  three parameter blocks plus a tied 16k embedding fit under 10M.
+- **A 16k vocabulary with tied input/output embeddings** is forced by the
+  parameter cap — Qwen3's 151,936-token vocabulary would spend ~58M
+  parameters on the embedding alone, six times the entire budget.
+- **Dropout 0**: the runs are well under one epoch of FineWeb, and stochastic
+  depth would confound the loop-count comparison.
+
+### Which checkpoint is published, and why
+
+The published checkpoint is the one with the **lowest validation
+cross-entropy** of everything trained, which is the plain reading of "best
+checkpoint". At the budgets reached that is `stack_k1_60m` — 60M tokens, and
+its optimum is **k = 1**.
+
+This deserves to be stated rather than hidden: **the best-scoring checkpoint
+is not the most looped one.** At matched budget (30M tokens) k=2 does beat
+k=1 by 0.0230 nats, so looping is not worthless; but doubling the data is
+worth ten times that, and the 60M run was the one that got the data. §3b
+explains why we think that ordering is structural rather than an accident of
+this budget, and §9 names the run that would test it.
 
 Residual-branch initialisation is scaled by `1/sqrt(2·depth)` where depth
 counts **parameter blocks, not loop applications**. This is deliberate: making
@@ -147,7 +206,7 @@ above, which are full-val):
 | `stack_compress_k2` | 60M | 2 | 4.4370 | 84.52 | 1.5515 |
 | `stack_compress_k1` | 60M | 1 | 4.4643 | 86.86 | 1.5611 |
 
-**The best model in the project is currently unlooped**, because it saw twice
+**The best-scoring model in the project is unlooped**, because it saw twice
 the data. That is the honest state of the leaderboard and the reason the
 remaining budget goes to tokens.
 
@@ -279,32 +338,37 @@ target and data"**, not "the teacher transferred it".
 
 ---
 
-## 5. Why this is the design submitted
+## 5. Why this design, and what it was built to make measurable
 
-Honestly: **it wins narrowly, and only on the axis the task constrains.**
-
-The task fixes parameters (≤10M) and tokens (≤100M) and leaves FLOPs free.
-Once both caps bind, the loop count is the *only* remaining variable — you
-cannot buy more parameters and you cannot buy more data. Under that
-accounting, K=2 is strictly better than K=1 at zero budget cost, so it is the
-right submission. Under any accounting that charges for compute, it is not.
-
-The design is also the one that made the measurement *possible*, which is the
-part worth defending on the "execution" criterion:
+The architecture is deliberately plain — a Qwen3 stack with one tied block in
+the middle. It is not claimed to be novel. What it was designed for is to make
+the loop question *answerable*, and that is the part worth defending on the
+execution criterion:
 
 - **K is the only difference between runs.** Same parameters, bit-identical
-  initial weights, same data order, same seed. Verified by smoke test.
-- **k=0 is a real forward pass**, bypassing the looped block entirely. Without
-  it, "the loops stopped mattering" cannot be distinguished from "the loop
-  learned the identity" — and the identity is the exact global minimum of the
-  distillation objective in E10.
+  initial weights, same data order, same seed. Residual-init scaling counts
+  parameter blocks rather than loop applications precisely so that changing K
+  does not change the starting point. Verified by a smoke test.
+- **k = 0 is a real forward pass**, bypassing the looped block entirely.
+  Without it, "the loops stopped mattering" cannot be distinguished from "the
+  loop learned the identity" — and the identity is the *exact global minimum*
+  of the distillation objective in E10, so this control is what makes that
+  experiment interpretable at all.
 - **Four cost axes are always reported** (token, step, FLOP, wall-clock),
-  because a looped run buys its extra applications somewhere.
+  because a looped run buys its extra applications somewhere and no single
+  axis is honest on its own.
 - **Inherited budgets are charged.** A model distilled from a pretrained
-  teacher carries that teacher's tokens and FLOPs in `tokens_total` /
-  `flops_total`, so a compression run cannot appear free.
+  teacher carries that teacher's tokens and FLOPs, so a compression run cannot
+  appear free.
+- **A frozen teacher, not a live one.** With shared weights and a stop-grad,
+  the distillation objective can be satisfied by degrading the deep branch
+  instead of improving the shallow one. Freezing removes that escape route;
+  without it E10's result would have been an artifact.
 
----
+Several of the project's conclusions turned on exactly these controls: the
+k=0 row, the frozen teacher, and the budget-matched `stack_k1_60m` each
+changed a reading that would otherwise have been wrong — including one of our
+own earlier ones (§3b).
 
 ## 6. Does this work at larger scale?
 
@@ -1334,7 +1398,7 @@ k=0 CE row are the detectors.
 5. **`stack_k4_distill0` degenerates to a near-identity loop** (`rel_step` → 0,
    CE(0) ≈ CE(4)), while `stack_k4_distill` does not.
 
-### Outcome (K=1/2/4 complete; K=8 and the variants pending)
+### Outcome (K=1, 2 and 4; K=8 was configured but never run)
 
 Run 2026-08-24 on a Kaggle T4, fp16, 30M-token probes. **These are the first
 CE-anchored models in the project** — §8.7's largest hole is closed. All three
@@ -1596,9 +1660,10 @@ is beaten on both axes simultaneously and has no case.
 
 **Data is worth 10.6x what looping is worth**, at comparable cost, and per
 PFLOP tokens still win (0.128 vs 0.089 nats/PFLOP). Every loop-side effect
-measured in this project is small next to simply training on more text — which
-is the strongest practical argument against the whole direction, and the
-reason the remaining budget goes to tokens, not to K.
+measured in this project is small next to simply training on more text. This
+is the strongest practical argument against the whole direction, and it is
+consistent with §3b: if looped depth is compressible, extra applications are
+not adding capacity, so there is nothing for them to convert compute into.
 
 #### Incidental: a noise floor
 

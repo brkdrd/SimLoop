@@ -26,7 +26,7 @@ Two lines of work live here:
   token, per step, per FLOP and per wall-clock minute.
 - **E1–E8 (suspended): SimSiam-style loop consistency.** `simloop/model.py` —
   every layer inside the loop, self-supervised cross-view objective, 9.44M
-  params. Findings in `REPORT.md` §E1–E8 and `CLAUDE.md` §8.
+  params. Findings in `REPORT.md`, Part II §E1–E8.
 
 ## Pipeline
 
