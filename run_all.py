@@ -38,6 +38,14 @@ STD_OK, STD_BAD = 0.30, 0.05
 STEP_FIXED = 1e-3
 
 
+def train_cfg_of(cfg_path):
+    try:
+        with open(cfg_path) as f:
+            return json.load(f).get("train", {})
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 def arch_of(cfg_path):
     """Which trainer a config belongs to. Missing key = the original SSL
     architecture, so every phase-1/2 config keeps working untouched."""
@@ -77,10 +85,14 @@ def data_complete(path):
 
 def resolve_data(data_dir):
     """Attached Kaggle dataset > already-prepared local shards > prepare now."""
-    for p in sorted(glob.glob("/kaggle/input/*")):
-        if data_complete(p):
-            print(f"[data] using attached Kaggle dataset: {p}", flush=True)
-            return p
+    # A dataset built from a saved version's output holds the whole working
+    # directory, so the shards sit a level or two down (<ds>/SimLoop/data),
+    # not at the dataset root.
+    for depth in ("*", "*/*", "*/*/*"):
+        for p in sorted(glob.glob(os.path.join("/kaggle/input", depth))):
+            if os.path.isdir(p) and data_complete(p):
+                print(f"[data] using attached Kaggle dataset: {p}", flush=True)
+                return p
     if data_complete(data_dir):
         print(f"[data] reusing prepared shards: {data_dir}", flush=True)
         return data_dir
@@ -209,8 +221,15 @@ def main():
         os.makedirs(out_dir, exist_ok=True)
         cmd = [sys.executable, trainer, "--config", cfg,
                "--data-dir", data, "--out-dir", out_dir]
-        if not args.full:
+        # budget_locked configs (e.g. the 60M-token control that has to match
+        # a compression run's inherited + own budget) keep their own budget;
+        # overriding it would silently turn the control into a duplicate.
+        if not args.full and not train_cfg_of(cfg).get("budget_locked"):
             cmd += ["--max-tokens", str(args.max_tokens)]
+        elif not args.full:
+            print(f"[{name}] budget_locked: using the config's own "
+                  f"{train_cfg_of(cfg).get('max_tokens'):,} tokens, "
+                  f"not --max-tokens", flush=True)
         latest = os.path.join(out_dir, "latest.pt")
         if os.path.exists(latest):
             cmd += ["--resume", latest]

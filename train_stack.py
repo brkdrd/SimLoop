@@ -36,6 +36,7 @@ compressed into one application" from "the loop learned to do nothing".
 
 import argparse
 import contextlib
+import glob
 import json
 import math
 import os
@@ -86,6 +87,7 @@ class TrainConfig:
     distill_tau: float = 1.0
     anytime_ce_weight: float = 0.0
     grad_checkpoint: bool = False
+    budget_locked: bool = False      # run_all must not override max_tokens
     log_every: int = 20
     eval_every: int = 250
     val_batches: int = 24
@@ -143,14 +145,42 @@ def distill_term(model, states, K, t: TrainConfig):
     raise ValueError(f"unknown distill_space: {t.distill_space}")
 
 
-def sibling_ckpt(out_dir, run_name, what):
-    """Resolve <work>/out/<run_name>/best.pt from this run's out_dir."""
-    p = os.path.join(os.path.dirname(os.path.abspath(out_dir)), run_name, "best.pt")
-    if not os.path.exists(p):
+KAGGLE_INPUT = "/kaggle/input"
+
+
+def find_run_ckpt(out_dir, run_name, search_roots=None):
+    """Locate another run's checkpoint.
+
+    Looks next to this run first (same session), then inside any attached
+    Kaggle dataset. A Kaggle dataset built from a saved version's output
+    contains the whole working directory, so the run sits at
+    <dataset>/out/<run_name> or <dataset>/<subdir>/out/<run_name> -- which is
+    the only way a teacher survives from one Kaggle session to the next.
+    """
+    cands = [os.path.join(os.path.dirname(os.path.abspath(out_dir)), run_name)]
+    roots = [KAGGLE_INPUT] if search_roots is None else search_roots
+    for root in roots:
+        for depth in ("*", "*/*"):
+            cands += sorted(glob.glob(os.path.join(root, depth, "out", run_name)))
+    for d in cands:
+        for name in ("best.pt", "final.pt", "latest.pt"):
+            path = os.path.join(d, name)
+            if os.path.exists(path):
+                return path, cands
+    return None, cands
+
+
+def sibling_ckpt(out_dir, run_name, what, search_roots=None):
+    path, searched = find_run_ckpt(out_dir, run_name, search_roots)
+    if path is None:
         raise SystemExit(
-            f"{what} checkpoint not found: {p}\n"
-            f"Run `python3 run_all.py --experiments {run_name}` first.")
-    return p
+            f"{what}: no checkpoint for run '{run_name}'. Looked in:\n  "
+            + "\n  ".join(searched)
+            + f"\n\nEither train it in this session first:\n"
+            f"  python3 run_all.py --experiments {run_name}\n"
+            f"or attach the earlier session's saved output as a Kaggle "
+            f"dataset (it is picked up from /kaggle/input automatically).")
+    return path
 
 
 def load_teacher(path, mcfg, device):

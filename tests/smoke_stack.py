@@ -291,4 +291,70 @@ with tempfile.TemporaryDirectory() as td:
 print("[17] budget accounting: inherited tokens/FLOPs carried into the "
       "checkpoint and the comparison; legacy logs fall back cleanly  OK")
 
+# 18. cross-session teacher lookup: a Kaggle dataset built from a saved
+#     session's output holds the whole working dir, so the teacher lives at
+#     <dataset>/out/<run> or <dataset>/<sub>/out/<run>, never beside this run
+from train_stack import find_run_ckpt
+
+with tempfile.TemporaryDirectory() as td:
+    here = os.path.join(td, "work", "out", "student"); os.makedirs(here)
+    fake_input = os.path.join(td, "input"); os.makedirs(fake_input)
+    # nothing anywhere yet
+    got, searched = find_run_ckpt(here, "stack_k4", [fake_input])
+    assert got is None and len(searched) >= 1
+    try:
+        sibling_ckpt(here, "stack_k4", "teacher_run", [fake_input]); assert False
+    except SystemExit as e:
+        assert "Looked in" in str(e) and "attach the earlier session" in str(e)
+    # one level down: <dataset>/out/<run>
+    d1 = os.path.join(fake_input, "simloop-v3", "out", "stack_k4"); os.makedirs(d1)
+    open(os.path.join(d1, "best.pt"), "w").close()
+    got, _ = find_run_ckpt(here, "stack_k4", [fake_input])
+    assert got == os.path.join(d1, "best.pt"), got
+    # two levels down, and a same-session copy must win over both
+    d2 = os.path.join(fake_input, "ds", "sub", "out", "stack_k4"); os.makedirs(d2)
+    open(os.path.join(d2, "best.pt"), "w").close()
+    local = os.path.join(td, "work", "out", "stack_k4"); os.makedirs(local)
+    open(os.path.join(local, "best.pt"), "w").close()
+    got, _ = find_run_ckpt(here, "stack_k4", [fake_input])
+    assert got == os.path.join(local, "best.pt"), got
+    # falls back through best -> final -> latest
+    os.remove(os.path.join(local, "best.pt"))
+    open(os.path.join(local, "latest.pt"), "w").close()
+    got, _ = find_run_ckpt(here, "stack_k4", [fake_input])
+    assert got.endswith("latest.pt"), got
+print("[18] teacher lookup: same session > /kaggle/input/*/out > "
+      "/kaggle/input/*/*/out, best>final>latest, actionable error  OK")
+
+# 19. run_all must not override a budget_locked config's token budget
+from run_all import train_cfg_of, data_complete as _dc
+
+locked = train_cfg_of(os.path.join(repo, "configs", "stack_k1_60m.json"))
+assert locked.get("budget_locked") is True and locked["max_tokens"] == 60_000_000
+free = train_cfg_of(os.path.join(repo, "configs", "stack_k4.json"))
+assert not free.get("budget_locked")
+# the compression runs and their control must add up to the same budget
+comp = train_cfg_of(os.path.join(repo, "configs", "stack_compress_k1.json"))
+teacher_budget = train_cfg_of(os.path.join(repo, "configs", "stack_k4.json"))["max_tokens"]
+assert comp["max_tokens"] + 30_000_000 == locked["max_tokens"], (
+    "compression total budget must match the stack_k1_60m control")
+print(f"[19] budget: compression {comp['max_tokens']/1e6:.0f}M + 30M inherited "
+      f"= control {locked['max_tokens']/1e6:.0f}M; budget_locked set  OK")
+
+# 20. attached-dataset data lookup reaches shards nested under the dataset root
+with tempfile.TemporaryDirectory() as td:
+    nested = os.path.join(td, "simloop-out", "SimLoop", "data")
+    os.makedirs(nested)
+    np.arange(100, dtype=np.uint16).tofile(os.path.join(nested, "val_000.bin"))
+    np.arange(500, dtype=np.uint16).tofile(os.path.join(nested, "train_000.bin"))
+    json.dump({"val_tokens": 100, "train_tokens": 500},
+              open(os.path.join(nested, "meta.json"), "w"))
+    assert _dc(nested), "nested shards not recognised"
+    assert not _dc(os.path.join(td, "simloop-out")), "dataset root is not the data dir"
+    hits = [p for d in ("*", "*/*", "*/*/*")
+            for p in sorted(glob.glob(os.path.join(td, d))) if os.path.isdir(p) and _dc(p)]
+    assert hits == [nested], hits
+print("[20] attached-dataset data lookup finds <ds>/SimLoop/data two levels "
+      "down, which is where a saved session's output actually puts it  OK")
+
 print("\nALL STACK SMOKE TESTS PASSED")

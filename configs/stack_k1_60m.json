@@ -49,6 +49,7 @@
     "val_batches": 32,
     "ckpt_every": 1000,
     "best_metric": "val_ce",
-    "seed": 1337
+    "seed": 1337,
+    "budget_locked": true
   }
 }
