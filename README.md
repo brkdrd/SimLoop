@@ -56,3 +56,25 @@ python3 tests/smoke.py && python3 tests/smoke_stack.py
 - `train.py` / `eval.py` / `probe.py` / `probe_lm.py` — E1–E8 entry points
 - `run_all.py` — one-command driver; dispatches on each config's `"arch"` key
 - `configs/` — one JSON per experiment (`stack_*` = E9, `phase*` = E1–E8)
+
+## Submission deliverables
+
+| # | deliverable | status |
+|---|---|---|
+| 1 | repo with a training script and an evaluation script | `run_all.py` / `train_stack.py` / `eval_stack.py` / `compare.py` |
+| 2 | report: every experiment, final architecture, why it wins, scale argument | `REPORT.md` — Part I is the summary, Part II the full log |
+| 3 | best checkpoint on a public Hugging Face repo | `upload_hf.py --ckpt out/<run>/best.pt --repo-id <user>/simloop` |
+
+```bash
+# the final runs (100M tokens each, the full budget)
+python3 run_all.py --full --experiments stack_k1,stack_k2,stack_k4,stack_k8
+python3 compare.py --plot
+
+# package and publish the winner (--dry-run stages it without uploading)
+python3 upload_hf.py --ckpt out/stack_k2/best.pt --repo-id <user>/simloop --dry-run
+```
+
+`upload_hf.py` strips the optimizer state, ships the model code alongside the
+weights so the checkpoint loads without cloning this repo, and **generates the
+model card from `eval_results.json`** rather than from prose, so no number in
+it can drift from what was measured.

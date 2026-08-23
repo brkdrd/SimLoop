@@ -1,4 +1,283 @@
-# SimLoop — experiment log
+# SimLoop — looped transformers under a 10M-parameter / 100M-token budget
+
+**Part I — submission summary.** Part II is the full experiment log.
+
+> **STATUS (2026-08-24).** Draft. The final 100M-token runs have not been
+> spent yet; every number below is from 30M-token probes and is marked as
+> such. Sections marked **[PENDING]** are placeholders that must be filled
+> from the final runs before submission. Nothing here is extrapolated.
+
+---
+
+## 0. Summary
+
+The task asks for a looped transformer whose validation perplexity is driven
+down by using *many* loops, and warns that current methods saturate past a
+handful. This project produced **two results and one non-result**, in the
+order they were found:
+
+1. **A general negative result about loop objectives (E1–E8).** We designed a
+   SimSiam-style cross-view objective intended to contract nuisance directions
+   without contracting the task trajectory. It failed, three times, in three
+   different ways — and the pattern generalises: **no measure of local
+   dissimilarity between consecutive loop states can force global progress.**
+   Each such term admits an orbit that satisfies it perfectly while computing
+   nothing (a pure rotation, a constant vector, a period-3 limit cycle). This
+   is the most transferable thing the project produced, and it applies to any
+   anti-idempotence regulariser, not just ours.
+
+2. **A clean measurement of what looping actually buys (E9).** With a design
+   in which the loop count `K` is the *only* difference between runs — same
+   parameters, bit-identical initial weights, same data order — looping is
+   worth **+0.022 nats** at matched parameters and tokens, **saturates by
+   K≈2**, is **actively harmful early in training**, and **loses on FLOPs**.
+   The loops never become redundant; they become *more* load-bearing.
+
+3. **The non-result:** we did not find a method that makes many loops pay. The
+   saturation the task describes reproduced in our own setting, and none of
+   our interventions moved it.
+
+**A negative result with analysis is what this is, and it is reported as
+such.** No claim below is stronger than its evidence.
+
+---
+
+## 1. Constraints, and how each was respected
+
+| constraint | required | actual | where verified |
+|---|---|---|---|
+| parameters | ≤ 10M incl. embeddings | **9,962,496** | asserted at train start; smoke test [1] over every shipped config |
+| training tokens | ≤ 100M | 30M spent so far | trainer stops at `max_tokens`; logged per step |
+| data | FineWeb | `HuggingFaceFW/fineweb`, `sample-10BT` | `prepare_data.py` |
+| objective | next-token prediction | causal CE | `train_stack.py` |
+| base architecture | Qwen3, modified | RMSNorm, RoPE, SwiGLU, GQA, QK-norm | `simloop/model.py` |
+| metric | val perplexity / bpb | both, always | `eval_stack.py` |
+
+**Leakage.** The validation split is the first 2000 documents of the FineWeb
+stream, held out *before* anything else is read: 1,539,803 tokens /
+6,352,969 bytes / 4.126 bytes-per-token. Train is the disjoint remainder,
+105M tokens on disk.
+
+**Tokenizer trap.** Qwen3's 151,936-token vocabulary would put ~58M
+parameters in the embedding alone at d_model=384 — 6x the entire budget. We
+train a 16,384-token byte-level BPE on FineWeb and tie input/output
+embeddings. Because perplexity is tokenizer-dependent, **bits-per-byte is
+reported alongside every perplexity**, and both a uniform and a *unigram*
+reference are computed on the same split (uniform 9.7041 nats; **unigram
+7.5476 nats / ppl 1896.10 / bpb 2.6392** — the real line to beat).
+
+**Determinism.** Fixed seed 1337, logged. E1 reproduced bit-identically
+across three separate sessions.
+
+---
+
+## 2. Final architecture
+
+```
+tokens
+  -> embedding (16,384 x 384, tied with the output head)
+  -> 1 unlooped transformer layer
+  -> ( 1 transformer layer ) applied K times      <- the loop, weight-tied
+  -> 1 unlooped transformer layer
+  -> RMSNorm -> tied LM head
+```
+
+| | |
+|---|---|
+| parameters | 9,962,496 |
+| d_model / d_mlp | 384 / 720 |
+| attention | 6 query heads, 2 KV heads (GQA), head_dim 64, QK-norm |
+| positional | RoPE, θ = 10,000 |
+| activation | SwiGLU |
+| normalisation | pre-RMSNorm, ε = 1e-6 |
+| context | 512 |
+| dropout | 0.0 |
+| **K** | **2** *(the depth that wins at 30M tokens; to be re-confirmed at 100M)* |
+
+`d_mlp = 720` is not a style choice: it is the largest value for which three
+parameter blocks plus a tied 16k embedding fit under 10M.
+
+Residual-branch initialisation is scaled by `1/sqrt(2·depth)` where depth
+counts **parameter blocks, not loop applications**. This is deliberate: making
+init depend on K would give the baseline and the looped runs different
+starting weights and destroy the controlled comparison that the entire E9
+result rests on.
+
+---
+
+## 3. Results **[PENDING — 30M-token probes only]**
+
+Full validation split (1,539,584 tokens), single checkpoint evaluated at every
+loop depth `k`:
+
+| model | best k | CE | ppl | bpb |
+|---|---|---|---|---|
+| `stack_k1` (unlooped baseline) | 1 | 4.6284 | 102.35 | 1.6184 |
+| **`stack_k2`** | **2** | **4.6060** | **100.08** | **1.6106** |
+| `stack_k4` | 4 | 4.6072 | 100.21 | 1.6110 |
+| unigram reference | — | 7.5476 | 1896.10 | 2.6392 |
+
+Loop-depth sweep of each checkpoint (CE at inference depth k):
+
+| k | 0 | 1 | 2 | 3 | 4 | 5 | 8 | 12 |
+|---|---|---|---|---|---|---|---|---|
+| `stack_k1` | 5.4973 | **4.6284** | 4.8049 | 5.0987 | 5.3796 | 5.6316 | 6.2502 | 6.8393 |
+| `stack_k2` | 5.7908 | 4.7876 | **4.6060** | 4.6752 | 4.8221 | 4.9940 | 5.4954 | 6.0350 |
+| `stack_k4` | 6.1446 | 5.1792 | 4.7810 | 4.6401 | **4.6072** | 4.6307 | 4.8455 | 5.2062 |
+
+Every model's optimum is exactly its training depth, with a clean U on either
+side. **This is the saturation curve the task set out to defeat, measured in
+our own setting.** It saturates by K≈2–4.
+
+---
+
+## 4. What we claim, and what we do not
+
+**Claimed, with evidence:**
+
+- Looping one layer buys ~0.02 nats at matched parameters and matched tokens
+  (E9, ordering stable across 10 consecutive evaluations and confirmed on two
+  independent validation subsets).
+- The benefit saturates by K≈2: K=4 buys −0.0009 nats over K=2 for 1.24x the
+  compute.
+- Looping *hurts* early training, monotonically in K, and the mechanism is
+  measured: an untrained looped block compounds a near-random map
+  (`std_ratio` at step 21 is 0.189 / 0.123 / 0.073 / 0.037 for K=1/2/4/8).
+- The extra applications never become redundant; `gap_1_K` grows 4.2–4.7x
+  over training. The loops are doing real, non-compressible-by-default work
+  (the k=0 control rules out the trivial identity-loop explanation:
+  CE(k=0) − CE(k=1) = 1.019 nats at K=4).
+- No local dissimilarity objective can force loop progress (E1–E8, three
+  independent formulations, three distinct degenerate optima).
+
+**Not claimed:**
+
+- That looping is a good use of compute. It is not: per FLOP the unlooped
+  baseline wins at every threshold measured.
+- That looping accelerates training. It does the opposite.
+- That any of this holds at 100M tokens, or at larger model scale. §6.
+- That the gain comes from *recurrence* rather than from *depth*. The
+  FLOP-matched tied-vs-untied control (`stack_small_untied4`) has not run.
+
+---
+
+## 5. Why this is the design submitted
+
+Honestly: **it wins narrowly, and only on the axis the task constrains.**
+
+The task fixes parameters (≤10M) and tokens (≤100M) and leaves FLOPs free.
+Once both caps bind, the loop count is the *only* remaining variable — you
+cannot buy more parameters and you cannot buy more data. Under that
+accounting, K=2 is strictly better than K=1 at zero budget cost, so it is the
+right submission. Under any accounting that charges for compute, it is not.
+
+The design is also the one that made the measurement *possible*, which is the
+part worth defending on the "execution" criterion:
+
+- **K is the only difference between runs.** Same parameters, bit-identical
+  initial weights, same data order, same seed. Verified by smoke test.
+- **k=0 is a real forward pass**, bypassing the looped block entirely. Without
+  it, "the loops stopped mattering" cannot be distinguished from "the loop
+  learned the identity" — and the identity is the exact global minimum of the
+  distillation objective in E10.
+- **Four cost axes are always reported** (token, step, FLOP, wall-clock),
+  because a looped run buys its extra applications somewhere.
+- **Inherited budgets are charged.** A model distilled from a pretrained
+  teacher carries that teacher's tokens and FLOPs in `tokens_total` /
+  `flops_total`, so a compression run cannot appear free.
+
+---
+
+## 6. Does the method work at larger scale?
+
+The task requires this argument and names a *bad* example — a large learnable
+value-embedding matrix, whose benefit dies as parameters and data grow. Any
+component whose usefulness shrinks with scale must be rejected or justified.
+Applying that test honestly to our own submission:
+
+### Components that scale (keep)
+
+RMSNorm, RoPE, SwiGLU, GQA, QK-norm, pre-norm residual layout, and
+weight-tying of the looped block itself are all scale-proven or
+scale-neutral. Nothing here has a size-dependent benefit.
+
+### Components that are budget devices, not contributions (declare, don't defend)
+
+- **16k vocabulary** and **tied input/output embeddings.** At 10M parameters
+  the embedding is 63% of the model, so tying is decisive. At 1B it is
+  marginal. These are forced by the parameter cap; they are not part of the
+  method and no claim rests on them.
+
+### The uncomfortable part: our own method fails this test
+
+At 10M parameters the tied head costs 12.6 MFLOPs/token and one layer
+application costs 8.5 — so **the head pays for most of the forward pass, and
+extra loops look cheap**: K=4 costs only 1.40x K=1 rather than the 2.0x it
+would cost if every application were paid for. That subsidy is an artifact of
+being tiny. Scaling our shape up with realistic vocabularies:
+
+| d_model | vocab | params | head share of fwd | K=4 / K=1 |
+|---|---|---|---|---|
+| 384 | 16k | 9.8M | 60.5% | **1.40x** |
+| 768 | 32k | 43M | 55.4% | 1.45x |
+| 1536 | 50k | 152M | 50.2% | 1.50x |
+| 2048 | 50k | 236M | 43.1% | **1.57x** |
+| — | head-free limit | — | 0% | 2.00x |
+
+The cost of looping **rises** with scale (1.40x → 1.57x and asymptotically
+2.0x), while the benefit we measured is already ~0 beyond K=2. Both curves
+move the wrong way.
+
+**Conclusion, stated plainly: we cannot argue that this method works at larger
+scale, and we do not.** By the task's own criterion it should be rejected.
+
+The one honest caveat in its favour is that **saturation depth may itself grow
+with scale** — a larger model may have more to gain from more refinement steps
+— and we have no evidence either way, because every run here is 10M parameters
+on 30M tokens. The experiment that would settle it is a saturation-depth-vs-
+model-size sweep (find best k at 10M, 40M, 150M parameters); if best-k grows,
+the method has a future, and if it is flat at 2, it does not.
+
+---
+
+## 7. Reproduction
+
+```bash
+pip install -r requirements.txt
+python3 tests/smoke.py && python3 tests/smoke_stack.py   # CPU, no data needed
+
+python3 run_all.py --full --experiments stack_k1,stack_k2,stack_k4,stack_k8
+python3 compare.py --plot
+python3 upload_hf.py --ckpt out/stack_k2/best.pt --repo-id <user>/simloop
+```
+
+Or open `notebooks/run_kaggle.ipynb` on Kaggle (GPU + Internet on) and Run All.
+`run_all.py` runs the smoke tests first and refuses to spend GPU time if they
+fail.
+
+---
+
+## 8. Limitations
+
+- **The 100M-token budget is unspent.** Every number is a 30M probe. **[PENDING]**
+- **No FLOP-matched tied-vs-untied control has run**, so "recurrence" vs
+  "depth" is unresolved.
+- **K=8 shares `lr=1e-3` and a K-independent init with every other run.** The
+  transient table shows that setting is progressively harsher at larger K, so
+  any K=8 result is a lower bound, not a verdict on K=8.
+- **E1–E8 produced no reference perplexity** — the tied head was untrained in
+  those runs, so their val CE (~9.83) sits *above* uniform and bounds nothing.
+- **E3** (SimSiam MLP predictor) never ran; predictor asymmetry remains the
+  one externally-supported hypothesis we did not test.
+- Single seed per configuration. The 0.022-nat effect is stable across
+  evaluations and validation subsets, but no seed variance was measured.
+
+---
+
+# Part II — Experiment log
+
+Every experiment run in this project, in order, including the failed ones.
+Part I above is the submission summary; this part is the evidence.
 
 Running record of every experiment, including failed ones, per the task
 requirements. Constraints and design rationale: `CLAUDE.md`.
@@ -711,12 +990,12 @@ result:
 
 ---
 
-# E9: `stack_k*` — is a looped layer a TRAINING ACCELERATOR?
+## E9: `stack_k*` — is a looped layer a TRAINING ACCELERATOR?
 
 **Pre-registered before running.** Predictions are written down here first so
 the outcome cannot be re-narrated afterwards.
 
-## The idea (user's)
+### The idea (user's)
 
 A different reason to loop than E1–E8 pursued. Running the same layer several
 times in a row may make it **train faster**: the layer is being asked to
@@ -732,7 +1011,7 @@ easier steps while it is still weak. Two follow-ons:
    output that all K applications produce — deep-to-shallow self-distillation
    — so the layer is taught directly what is wanted of it.
 
-## Relation to E1–E8: the anti-goal is inverted
+### Relation to E1–E8: the anti-goal is inverted
 
 CLAUDE.md §6 names idempotence (`f∘f = f`) as the failure mode to defeat: it
 is what makes extra compute worthless. **E9 wants exactly that outcome**, for
@@ -747,7 +1026,7 @@ E9 also fixes the largest hole in §8.7: **no CE-anchored model was ever
 trained**, so nothing in E1–E8 could be compared to a working language model.
 Every E9 run is a plain next-token-prediction model with a real perplexity.
 
-## Architecture (new: `simloop/stack.py`, `StackedLoop`)
+### Architecture (new: `simloop/stack.py`, `StackedLoop`)
 
 ```
 embed -> [1 unlooped layer] -> ( 1 looped layer ) x K -> [1 unlooped layer] -> RMSNorm -> tied head
@@ -781,7 +1060,7 @@ K=1, 2, 4 and 8 runs start from bit-identical weights, consume the same data
 in the same order under the same seed, and differ **only** in how many times
 the middle block is applied. Verified by smoke test [2].
 
-## Cost of a loop application
+### Cost of a loop application
 
 | K | FLOPs/token (fwd+bwd) | vs K=1 |
 |---|---|---|
@@ -797,7 +1076,7 @@ CLAUDE.md §5: K=4 has to be only 1.40x better per token to break even per
 FLOP, not 4x. It is also a scale caveat — at a larger d_model the head stops
 dominating and the ratio moves toward K.
 
-## What is measured
+### What is measured
 
 Learning speed is reported four ways, because a looped run buys its extra
 applications somewhere and no single axis is honest on its own:
@@ -823,7 +1102,7 @@ the three ways "the loops stopped mattering" can happen:
 Without the k=0 row the first and second are indistinguishable, and the second
 is the trivial minimiser of the distillation term in idea 2.
 
-## The runs
+### The runs
 
 | config | K | change |
 |---|---|---|
@@ -837,7 +1116,7 @@ is the trivial minimiser of the distillation term in idea 2.
 | `stack_k4_distill0` | 4 | the same from step 0 — the control for the trap below |
 | `stack_k4_anytime` | 4 | + CE at every intermediate depth (makes an early exit legitimate) |
 
-## Two confounds this design does NOT remove, and one control set that does
+### Two confounds this design does NOT remove, and one control set that does
 
 **1. Depth.** K=4 is not only "the same layer given more tries", it is also a
 6-layer-deep computation against the baseline's 3. Deeper networks reach lower
@@ -873,7 +1152,7 @@ nothing), but not the variance part. No control for it is run here; it stays
 an open alternative explanation for any per-token speedup, and the report must
 name it rather than claim the iterative-refinement mechanism by default.
 
-## Design risk, stated in advance
+### Design risk, stated in advance
 
 **The distillation term's global minimum is the loop block becoming the
 identity.** `1 − cos(h_k, sg(h_K))` is exactly zero when `f = id`, at which
@@ -884,7 +1163,7 @@ delays the term until the loops have already learned to do something (0.3 for
 control that shows what happens without the delay. `rel_step` per k and the
 k=0 CE row are the detectors.
 
-## Predictions
+### Predictions
 
 1. **Per token, K>1 beats K=1 early and the gap closes later.** The premise is
    that looping helps *while the layer is still weak*. If K=4 is not ahead of
@@ -902,7 +1181,7 @@ k=0 CE row are the detectors.
 5. **`stack_k4_distill0` degenerates to a near-identity loop** (`rel_step` → 0,
    CE(0) ≈ CE(4)), while `stack_k4_distill` does not.
 
-## Outcome (K=1/2/4 complete; K=8 and the variants pending)
+### Outcome (K=1/2/4 complete; K=8 and the variants pending)
 
 Run 2026-08-24 on a Kaggle T4, fp16, 30M-token probes. **These are the first
 CE-anchored models in the project** — §8.7's largest hole is closed. All three
@@ -1018,11 +1297,11 @@ which has not been run.
 
 ---
 
-# E10: `stack_compress_*` — can one application do what four were doing?
+## E10: `stack_compress_*` — can one application do what four were doing?
 
 **Pre-registered before running**, on top of E9's completed K=1/2/4 results.
 
-## The idea (user's)
+### The idea (user's)
 
 E9 showed the loops never become redundant on their own — `gap_1_K` *grows*.
 So stop waiting for it: let the model saturate at K=4, freeze it, and then
@@ -1030,7 +1309,7 @@ So stop waiting for it: let the model saturate at K=4, freeze it, and then
 application**. If that succeeds, the loops were a training device after all:
 you pay K=4 during training and ship a K=1 model.
 
-## Why the teacher must be frozen
+### Why the teacher must be frozen
 
 The E9 variant `stack_k4_distill` uses a live self-teacher with a stop-grad.
 Stop-grad blocks the gradient through the target but **not** the effect of the
@@ -1045,7 +1324,7 @@ Distillation is on the **output distribution** (KL, Hinton T² scaling), because
 "match the predictions from itself" is a statement about predictions, not
 hidden states.
 
-## The runs
+### The runs
 
 | config | student | teacher | init from | asks |
 |---|---|---|---|---|
@@ -1059,7 +1338,7 @@ All compression runs are 30M tokens on top of `stack_k4`'s 30M, so
 `compare.py` now charges every run for tokens and FLOPs it *inherited*
 (`tokens_total` / `flops_total`). Without that, compression would look free.
 
-## The number to beat, and the ceiling on the payoff
+### The number to beat, and the ceiling on the payoff
 
 From E9's full-val sweep: `stack_k4` scores **5.1792** at k=1 and **4.6072** at
 k=4, so the compression has **0.572 nats** to close. But `stack_k1` trained
@@ -1075,7 +1354,7 @@ buying *expressivity* from recurrence buying *optimisation*, and E9 cannot
 answer it. The answer also transfers: if depth-K work compresses into one
 application here, the same recipe applies wherever the K-vs-1 gap is larger.
 
-## Predictions
+### Predictions
 
 1. **A residual gap will survive.** E9's `gap_1_K` grew monotonically
    (0.127 → 0.593 for K=4), i.e. the depth-4 function became *less* like
@@ -1096,7 +1375,7 @@ application here, the same recipe applies wherever the K-vs-1 gap is larger.
    If it approaches 1.0 while CE stays behind, the student is matching the
    teacher's argmax but not its calibration.
 
-## Outcome
+### Outcome
 
 *Not yet run.* Requires `stack_k4` to exist; the trainer resolves it as a
 sibling run and exits with instructions if it does not.
