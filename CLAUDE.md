@@ -121,3 +121,166 @@ If yes, it is the wrong loss.
 - Prefer small, fast, reproducible ablations over one big run.
 - Training hardware is not local (no CUDA device in this WSL environment) — code must run on a
   single rented GPU and be launchable from a single script.
+
+---
+
+# 8. Experimental record — synthesis for the report
+
+Per-experiment detail (setup, logs, tables) lives in `REPORT.md`. This section
+holds the **cross-cutting observations** that the report should be built
+around, with the evidence attached to each. Written 2026-08-23, after E8, when
+the SSL-only direction was suspended for time.
+
+## 8.1 What was actually run
+
+All runs: 9,439,360 params, 16k BPE, FineWeb sample-10BT, seed 1337,
+16,384 tokens/step, **10M-token probes only — the 100M budget was never spent**.
+
+| id | config | change | outcome |
+|---|---|---|---|
+| E1 | `phase1_ssl` | pure consistency | collapsed by step 21, fixed point by ~800 |
+| E2 | `phase1b_vicreg` | + var 25 / cov 1 / progress hinge | no collapse; saturating k-curve; no content |
+| E3 | `phase1c_mlp_predictor` | SimSiam MLP predictor | **never run** |
+| E4 | `phase1d_loopce` | + maximize CE(z_n, z_n+1) | collapsed; term caused it |
+| E5 | `phase1e_sched` | + power-law depth schedule | collapsed, same curve as E1/E4 |
+| E6 | `phase1f_guarded` | E5 + var/cov | **never run** (superseded) |
+| E7 | `phase2_allsteps` | all-step gradients, hill schedule, logkl | no collapse; idempotence defeated; flat CE |
+| E8 | `phase2_inputaug` | input-side augmentation | contraction measured; period-3 limit cycle |
+| — | `base_ce` | CE-only baseline | **never run** |
+
+## 8.2 Principal finding: three degenerate maximizers of anti-idempotence
+
+The strongest result in the project, and the one the report should lead with.
+Three independent attempts to forbid `f∘f = f`, three different degenerate
+solutions, all satisfying their own metric at or near its optimum:
+
+| term | intended meaning | degenerate maximizer | evidence |
+|---|---|---|---|
+| displacement hinge `‖z_{n+1}−z_n‖` | states must move | a pure rotation | E2: term <0.3% of loss, never fired, yet k-curve saturated by k≈8 |
+| `CE(softmax z_n, softmax z_{n+1})` | states must differ | a **constant vector** | E4: H reached 5.945 = 99.91% of ln 384 while KL fell 160x to 6.7e-6 |
+| `log KL(z_n ‖ z_{n+1})` | states must diverge | a **period-3 limit cycle** | E8: KL up to 15.2 while `z_{n+3} ≈ z_n`; KL dips at n ≡ 2 mod 3; val CE and step_cos oscillate on the same period |
+
+**Generalization: no measure of LOCAL dissimilarity between consecutive states
+can force GLOBAL progress.** Every such term admits an orbit that never
+converges and never improves. An anti-idempotence objective must be anchored
+to the task — e.g. "CE at depth n+1 must beat CE at depth n" — which is only
+definable once `ce_weight > 0`. This is a general claim about loop objectives,
+not specific to SimLoop, and is the most transferable thing produced here.
+
+Note the constant vector is reachable *because* RMSNorm preserves it — an
+architecture-specific trap worth stating.
+
+## 8.3 Batch collapse is cross-token; idempotence is cross-depth
+
+Cleanly separated, with a three-point control. E1 (no depth term), E4 (flat CE
+repulsion), E5 (scheduled repulsion at double weight) give std_ratio at step 81
+of **0.048 / 0.046 / 0.050** — identical to within 0.005. E2, the only run with
+a cross-token term, gives **0.939**.
+
+**Depth-axis reweighting cannot fix a cross-token failure, however the schedule
+is shaped.** Only var/cov (or a predictor, or CE) ever held std_ratio up.
+Corollary for the report: four of eight runs collapsed, and every one of them
+lacked a cross-token guard.
+
+E2's own decomposition: covariance was 87% of the loss at step 1; var+cov
+outweighed consistency 14x at step 21 — the step where E1 had already
+collapsed. Consistency was traded away (−0.894 → −0.325) and re-earned
+(−0.849) once var/cov were satisfied.
+
+## 8.4 Contraction in nuisance directions: real, learnable, shallow
+
+The one piece of positive evidence for the premise in §6. Measurable only in
+E8, because only E8 injected the perturbation once (see §8.5). With p=0.1
+dropout the expected branch cosine at z0 is (1−p) = 0.900:
+
+| depth | 0 | 2 | 5 | 8 | 11 | 15 |
+|---|---|---|---|---|---|---|
+| divergence (1−cos) | 0.100 | **0.027** | 0.042 | 0.056 | 0.070 | 0.086 |
+
+**Contracts 3.7x over the first two loops, then expands 3.2x over the next
+thirteen.** It is learnable — the depth-2 cosine went 0.816 (step 81) → 0.973
+(step 601). So the loop *can* be trained to contract nuisance; the property
+simply does not persist with depth, which is the honest statement of how far
+this got.
+
+## 8.5 Methodological finding: E1–E7 had no input augmentation
+
+`z0 = model.embed(x)` was **shared by both branches**; they diverged only via
+ordinary transformer dropout resampled at every one of the K loop
+applications. That is not the specified design ("two dropouts of the same
+input"), and it makes contraction unmeasurable in principle — fresh nuisance
+arrives faster than any contraction can remove it. It also explains E7's
+`consist_cos` falling with depth (0.786 → 0.601) *despite* the schedule
+weighting consistency more heavily at depth: noise accumulation outran the
+schedule. Fixed in E8 via `aug_mode`. Report this as a real error found and
+corrected, with the E7/E8 contrast as the evidence that it mattered.
+
+## 8.6 Metric traps discovered (all cost real time)
+
+- **Consistency is a negative-cosine loss.** `consist = −1.0` is *perfect*
+  agreement, i.e. collapse. `best_metric: val_consistency` therefore selects
+  the most collapsed checkpoint. Fixed via `val_obj`. Logs now also carry
+  `consist_cos`.
+- **Effective rank lies after collapse.** It is computed on centered states;
+  once everything collapses to one direction the mean removes it and erank
+  measures near-isotropic residual noise. E1 showed erank 100–200 while fully
+  collapsed. `std_ratio` is the trustworthy detector; erank is only meaningful
+  when std_ratio is healthy.
+- **An untrained tied head puts val CE ABOVE uniform.** Every phase-1 run
+  reports val CE ≈ 9.83–9.86 against ln(16384) = 9.7041, because the head
+  receives no gradient when `ce_weight = 0`. **Perplexity from these runs
+  bounds nothing about representation quality** — a point the report must make
+  before quoting any phase-1 ppl number.
+- **Uniform is the wrong reference; unigram is the floor.** Measured:
+  uniform 9.7041 / ppl 16384 / bpb 3.3933; **unigram 7.5476 / ppl 1896.10 /
+  bpb 2.6392**.
+- **Beating unigram is itself a low bar** for a linear probe: the state
+  contains the current token, and current→next (bigram) statistics are
+  linearly decodable from *any* projection, including an untrained network's.
+  Hence `probe_lm.py` ships a random-init control; **the control is the claim,
+  not the unigram comparison.**
+
+## 8.7 What was never established — hard limits on every claim
+
+The report must state these plainly; they bound what can be concluded.
+
+- **No CE-anchored model was ever trained.** `base_ce` never ran, so there is
+  no reference perplexity, no ppl-vs-K curve for a working LM, and **no
+  evidence about whether loop saturation even occurs at this scale**. The
+  premise the whole project attacks was never verified in our own setting.
+- **No FLOP-matched or wall-clock-matched comparison** exists (required by §5).
+- **The linear probe never completed.** Partial signal only: mean CE 7.4277
+  across depths {1,2,4,8,16} at step 123/1220, below the unigram floor —
+  **but the random-init control never ran, so this is uninterpretable.** Do not
+  present it as a positive result.
+- **The 100M-token budget was never spent.** Every run was a 10M probe
+  (611 steps). All conclusions are about early training only.
+- **E3 (SimSiam MLP predictor) never ran**, so "predictor asymmetry alone
+  fixes collapse" — the one hypothesis with direct external support — remains
+  untested.
+- **The abstraction hypothesis was never fairly tested.** Within- minus
+  across-category cosine peaked at 0.0067 (E7, k=7) and was *negative* at every
+  k in E8, always <1% of the ~0.5 baseline similarity. But a model never
+  trained to predict anything has no reason to build semantic categories, so
+  this is "untested", not "refuted".
+
+## 8.8 Infrastructure that does work (reusable, worth stating)
+
+Parameter budget verified at 9,439,360 ≤ 10M with tied 16k embeddings.
+Val split held out before any shuffling: 1,539,803 tokens / 6,352,969 bytes /
+4.126 bytes-per-token, from the first 2000 stream documents; train 105M tokens
+disjoint. bpb reported alongside ppl throughout. Determinism verified — E1
+reproduced bit-identically across three separate sessions (step 1 consist
+−0.8936665058135986 every time). 16 smoke tests covering the loss terms,
+shard writer, schedule, all-steps equivalence, and aug modes.
+Timings, 10M tokens on a Kaggle T4: ~73 min single-pair, ~96–98 min all-steps.
+
+## 8.9 If the direction is resumed
+
+In priority order, from the evidence above:
+1. `base_ce` first — nothing else is interpretable without it.
+2. Anchor anti-idempotence to the task (CE at n+1 must beat CE at n); §8.2
+   says every unanchored form fails.
+3. Keep a cross-token guard in every configuration (§8.3).
+4. Keep `aug_mode: "input"` so contraction stays measurable (§8.4, §8.5).
+5. E3's predictor asymmetry is the cheapest untested hypothesis.
