@@ -2,6 +2,17 @@
 
 **Part I — submission summary.** Part II is the full experiment log.
 
+| deliverable | where |
+|---|---|
+| code (training + evaluation) | this repository |
+| report | this file — Part I summary, Part II every experiment |
+| **best checkpoint** | **[huggingface.co/brkdrd/simloop](https://huggingface.co/brkdrd/simloop)** |
+
+The published checkpoint is 9,962,496 parameters trained on 60,014,592
+FineWeb tokens, scoring **CE 4.3966 / perplexity 81.17 / 1.5374 bits-per-byte**
+on the held-out validation split of 1,539,584 tokens. The unigram reference on
+that same split is perplexity 1896.10 / 2.6392 bpb.
+
 > **STATUS.** Final. All results are from 30M- and 60M-token runs; the 100M
 > token allowance was not fully spent, and that is recorded as a limitation
 > (§8) rather than papered over. Every number below was measured — nothing is
@@ -165,10 +176,15 @@ here, is the three-block arrangement above.
 
 ### Which checkpoint is published, and why
 
-The published checkpoint is the one with the **lowest validation
-cross-entropy** of everything trained, which is the plain reading of "best
-checkpoint". At the budgets reached that is `stack_k1_60m` — 60M tokens, and
-its optimum is **k = 1**.
+The published checkpoint — **[huggingface.co/brkdrd/simloop](https://huggingface.co/brkdrd/simloop)** — is the
+one with the **lowest validation cross-entropy** of everything trained, which
+is the plain reading of "best checkpoint". At the budgets reached that is
+`stack_k1_60m`: 60,014,592 tokens, optimum **k = 1**, and on the full
+validation split **CE 4.3966 / ppl 81.17 / bpb 1.5374**.
+
+Because the looped block is weight-tied, that single checkpoint can be run at
+any depth; `eval_results.json` in the HF repo carries its cross-entropy at
+every `k` from 0 to 12, and `load_example.py` there loads it in ten lines.
 
 This deserves to be stated rather than hidden: **the best-scoring checkpoint
 is not the most looped one.** At matched budget (30M tokens) k=2 does beat
@@ -202,9 +218,13 @@ above, which are full-val):
 
 | model | tokens | inference K | CE | ppl | bpb |
 |---|---|---|---|---|---|
-| **`stack_k1_60m`** | **60M** | **1** | **4.3328** | **76.16** | **1.5150** |
+| **`stack_k1_60m`** (published) | **60M** | **1** | **4.3328** | **76.16** | **1.5150** |
 | `stack_compress_k2` | 60M | 2 | 4.4370 | 84.52 | 1.5515 |
 | `stack_compress_k1` | 60M | 1 | 4.4643 | 86.86 | 1.5611 |
+
+On the **full** validation split (1,539,584 tokens) the published
+`stack_k1_60m` scores **CE 4.3966 / ppl 81.17 / bpb 1.5374** — the subset
+figures above run slightly optimistic, as they do for every row.
 
 **The best-scoring model in the project is unlooped**, because it saw twice
 the data. That is the honest state of the leaderboard and the reason the
