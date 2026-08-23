@@ -708,3 +708,200 @@ result:
 - **falling** -> the loop AMPLIFIES input perturbations, which would mean
   depth is actively destroying information and would explain the flat CE
   curve in E7 far better than anything proposed so far.
+
+---
+
+# E9: `stack_k*` — is a looped layer a TRAINING ACCELERATOR?
+
+**Pre-registered before running.** Predictions are written down here first so
+the outcome cannot be re-narrated afterwards.
+
+## The idea (user's)
+
+A different reason to loop than E1–E8 pursued. Running the same layer several
+times in a row may make it **train faster**: the layer is being asked to
+produce, in one application, an output it is not yet good enough to produce,
+and repeating the application lets it arrive at that output over several
+easier steps while it is still weak. Two follow-ons:
+
+1. **The loops should become redundant.** If the layer eventually learns to do
+   in one application what it needed several for, the extra applications stop
+   changing the output and can be **dropped**, leaving a shallow, cheap model
+   that got there faster.
+2. **If they do not, force it.** Train the *first* application to produce the
+   output that all K applications produce — deep-to-shallow self-distillation
+   — so the layer is taught directly what is wanted of it.
+
+## Relation to E1–E8: the anti-goal is inverted
+
+CLAUDE.md §6 names idempotence (`f∘f = f`) as the failure mode to defeat: it
+is what makes extra compute worthless. **E9 wants exactly that outcome**, for
+a different purpose — here idempotence means "the scaffolding did its job and
+can be removed". The two directions are not in conflict, they answer different
+questions (FLOPs-per-parameter scaling vs optimisation speed), but the report
+must not quote E9 as progress on the E1–E8 goal. If E9's loops turn out *not*
+to become redundant, that is simultaneously a negative result for idea 1 and a
+positive one for the original task.
+
+E9 also fixes the largest hole in §8.7: **no CE-anchored model was ever
+trained**, so nothing in E1–E8 could be compared to a working language model.
+Every E9 run is a plain next-token-prediction model with a real perplexity.
+
+## Architecture (new: `simloop/stack.py`, `StackedLoop`)
+
+```
+embed -> [1 unlooped layer] -> ( 1 looped layer ) x K -> [1 unlooped layer] -> RMSNorm -> tied head
+```
+
+Qwen3 primitives reused verbatim from `simloop/model.py` (RMSNorm, RoPE,
+SwiGLU, GQA, QK-norm). Deliberately a separate class, so every E1–E8 result
+stays bit-reproducible.
+
+| | |
+|---|---|
+| params | **9,962,496** ≤ 10M, tied 16k embedding |
+| d_model / d_mlp | 384 / 720 |
+| blocks | 1 pre + 1 looped + 1 post (3 parameter blocks) |
+| data | unchanged — same tokenizer, same shards, same held-out val split |
+| dropout | **0.0** (well under one epoch, and it would confound K) |
+| tokens/step | 16,384 (batch 16 x seq 512 x accum 2) — identical in every run |
+
+The micro-batch is 16 rather than 32 because the logits tensor at V=16,384 is
+~0.5GB in fp16 plus an fp32 copy inside `cross_entropy`; tokens-per-step is
+held at 16,384 by grad accumulation so the curves stay comparable.
+Mixed precision picks bf16 where the GPU supports it and fp16 + GradScaler
+otherwise (a Kaggle T4 is sm_75 and has no native bf16).
+
+`d_mlp = 720` rather than 1024: 720 is the largest value for which three
+parameter blocks plus a tied 16k embedding fit under 10M.
+
+**The controlled comparison.** Initialisation does not depend on K — the
+residual-init scale counts *parameter blocks*, not loop applications — so the
+K=1, 2, 4 and 8 runs start from bit-identical weights, consume the same data
+in the same order under the same seed, and differ **only** in how many times
+the middle block is applied. Verified by smoke test [2].
+
+## Cost of a loop application
+
+| K | FLOPs/token (fwd+bwd) | vs K=1 |
+|---|---|---|
+| 1 | 63.3M | 1.00x |
+| 2 | 71.8M | 1.13x |
+| 4 | 88.8M | 1.40x |
+| 8 | 122.9M | 1.94x |
+
+Extra loops are **cheap** here, because the tied head (2·384·16384 = 12.6
+MFLOP/token) is a fixed cost that dwarfs one layer application (8.5
+MFLOP/token). This matters for the FLOP-matched comparison required by
+CLAUDE.md §5: K=4 has to be only 1.40x better per token to break even per
+FLOP, not 4x. It is also a scale caveat — at a larger d_model the head stops
+dominating and the ratio moves toward K.
+
+## What is measured
+
+Learning speed is reported four ways, because a looped run buys its extra
+applications somewhere and no single axis is honest on its own:
+
+* **per token** — the task's hard constraint is 100M tokens, so this is the headline;
+* **per step** — what "optimisation speed" usually means;
+* **per FLOP** — the compute-matched comparison;
+* **per wall-clock minute** — what it costs on the rented GPU.
+
+`compare.py` reports tokens/steps/PFLOPs/minutes to first reach each of a
+ladder of validation-CE thresholds, with the ratio against the K=1 run.
+
+**Every eval records val CE at every k in [0, 8]**, including **k = 0, which
+bypasses the looped block entirely**. That row is the control that separates
+the three ways "the loops stopped mattering" can happen:
+
+| pattern | reading |
+|---|---|
+| CE(0) ≫ CE(1) ≈ CE(K) | loops did real work and one application now suffices — **the hypothesis** |
+| CE(0) ≈ CE(1) ≈ CE(K) | the block learned to be the identity — redundant, but never useful |
+| CE(0) ≫ CE(1) ≫ CE(K) | depth still pays — loops are **not** redundant |
+
+Without the k=0 row the first and second are indistinguishable, and the second
+is the trivial minimiser of the distillation term in idea 2.
+
+## The runs
+
+| config | K | change |
+|---|---|---|
+| `stack_k1` | 1 | baseline: the same network, unlooped |
+| `stack_k2` | 2 | |
+| `stack_k4` | 4 | |
+| `stack_k8` | 8 | gradient checkpointing on |
+| `stack_k4_autodrop` | 4 → | drop a loop whenever CE(K−1) − CE(K) < 0.01 nats |
+| `stack_k4_anneal` | 4 → 1 | K annealed linearly over steps 40%–80%: scaffolding, then removed |
+| `stack_k4_distill` | 4 | + distil every k<K onto sg(h_K), from 30% of the run |
+| `stack_k4_distill0` | 4 | the same from step 0 — the control for the trap below |
+| `stack_k4_anytime` | 4 | + CE at every intermediate depth (makes an early exit legitimate) |
+
+## Two confounds this design does NOT remove, and one control set that does
+
+**1. Depth.** K=4 is not only "the same layer given more tries", it is also a
+6-layer-deep computation against the baseline's 3. Deeper networks reach lower
+loss per token regardless of any scaffolding story, so `stack_k1` vs
+`stack_k4` cannot by itself separate "recurrence helps training" from
+"depth helps, as usual". The control is an **untied** net with the same number
+of layer applications and independent weights — which does **not fit the
+budget at the headline width**: 1 pre + 4 distinct mid + 1 post at d_model 384
+/ d_mlp 720 is 13.6M params, and forcing it under 10M would require d_mlp ≤
+194, i.e. changing the width instead of only the tying.
+
+So the control set is shipped at a reduced width where all three fit:
+
+| config | params | layer applications | middle blocks |
+|---|---|---|---|
+| `stack_small_k1` | 6,273,152 | 3 | 1, applied once |
+| `stack_small_k4` | 6,273,152 | 6 | 1, applied 4x (tied) |
+| `stack_small_untied4` | 8,351,744 | 6 | 4, independent |
+
+`stack_small_k4` and `stack_small_untied4` are **exactly FLOP-matched**
+(54,804,480 FLOPs/token, fwd+bwd) and differ only in whether the four middle
+layers share weights. `k1 → k4` is the effect of extra applications at fixed
+parameters; `k4 → untied4` is the price of tying at fixed compute. Not in the
+default plan — run with
+`python3 run_all.py --experiments stack_small_k1,stack_small_k4,stack_small_untied4`.
+
+**2. Gradient statistics.** The looped layer accumulates gradient from K
+different inputs per step, which is a variance reduction on that layer's
+update — closer to "a larger batch for one layer" than to "iterative
+computation". Adam removes the *scale* part of this confound (its update is
+per-parameter scale-invariant, so a uniformly K-times-larger gradient changes
+nothing), but not the variance part. No control for it is run here; it stays
+an open alternative explanation for any per-token speedup, and the report must
+name it rather than claim the iterative-refinement mechanism by default.
+
+## Design risk, stated in advance
+
+**The distillation term's global minimum is the loop block becoming the
+identity.** `1 − cos(h_k, sg(h_K))` is exactly zero when `f = id`, at which
+point the loops are perfectly "redundant" and have never computed anything.
+Confirmed as an exact zero by smoke test [6]. Two guards: `distill_start_frac`
+delays the term until the loops have already learned to do something (0.3 for
+`stack_k4_distill`), and `stack_k4_distill0` runs it from step 0 as the
+control that shows what happens without the delay. `rel_step` per k and the
+k=0 CE row are the detectors.
+
+## Predictions
+
+1. **Per token, K>1 beats K=1 early and the gap closes later.** The premise is
+   that looping helps *while the layer is still weak*. If K=4 is not ahead of
+   K=1 within the first few M tokens, idea 1 is wrong at this scale.
+2. **Per FLOP, K=1 wins unless the per-token gap exceeds 1.40x** (K=4) / 1.94x
+   (K=8). This is the number that decides whether looping is a real
+   accelerator or just compute spent early.
+3. **`gap_1_K` shrinks over training** if the redundancy story holds. If it is
+   flat or growing at 30M tokens, the loops are not scaffolding — they are
+   doing work the single application cannot do, which contradicts idea 1 and
+   supports the original task's premise instead.
+4. **K=8 will not be 2x K=4.** With one layer per application and no per-step
+   conditioning, returns should flatten; where it flattens is the saturation
+   point E1–E8 were trying to push out.
+5. **`stack_k4_distill0` degenerates to a near-identity loop** (`rel_step` → 0,
+   CE(0) ≈ CE(4)), while `stack_k4_distill` does not.
+
+## Outcome
+
+*Not yet run.*

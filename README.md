@@ -1,8 +1,19 @@
 # SimLoop
 
-Looped (weight-tied) Qwen3-style transformer trained with SimSiam-style
-loop consistency. See `CLAUDE.md` for the full task constraints and design
-rationale. 9.44M params (vocab 16k, d=384, 2-layer block), budget ≤10M.
+Looped (weight-tied) Qwen3-style transformers under a ≤10M parameter /
+≤100M token budget on FineWeb. See `CLAUDE.md` for the task constraints and
+design rationale, `REPORT.md` for every experiment including the failed ones.
+
+Two lines of work live here:
+
+- **E9 (current): is a looped layer a *training accelerator*?**
+  `simloop/stack.py` — `embed → 1 layer → (1 looped layer)×K → 1 layer → tied
+  head`, 9.96M params. The K=1, 2, 4, 8 runs share init, seed and data order,
+  so K is the only difference, and `compare.py` reports learning speed per
+  token, per step, per FLOP and per wall-clock minute.
+- **E1–E8 (suspended): SimSiam-style loop consistency.** `simloop/model.py` —
+  every layer inside the loop, self-supervised cross-view objective, 9.44M
+  params. Findings in `REPORT.md` §E1–E8 and `CLAUDE.md` §8.
 
 ## Pipeline
 
@@ -16,23 +27,32 @@ python3 train_tokenizer.py
 #    (first 2000 docs = val holdout, taken before anything else)
 python3 prepare_data.py
 
-# 3. train (phase 1: siamese loop-consistency only; token cap enforced)
+# 3a. E9: the whole sweep, data -> train -> eval -> compare (this is what
+#     the Kaggle notebook runs)
+python3 run_all.py                       # K = 1, 2, 4, 8 at 30M tokens
+python3 run_all.py --full                # the same at the 100M budget
+
+#  or one run at a time
+python3 train_stack.py --config configs/stack_k4.json
+python3 eval_stack.py  --ckpt out/stack_k4/best.pt   # ce/ppl/bpb vs k, incl. k=0
+python3 compare.py --plot                            # learning-speed tables + curves.png
+
+# 3b. E1-E8: the suspended self-supervised line
 python3 train.py --config configs/phase1_ssl.json
-
-# 4. evaluate: val ce/ppl/bpb + diagnostics as a function of loop count k
-python3 eval.py --ckpt out/phase1_ssl/best.pt
-
-# 5. abstraction probe (within- vs across-category cosine per loop)
+python3 eval.py  --ckpt out/phase1_ssl/best.pt
 python3 probe.py --ckpt out/phase1_ssl/best.pt
 
-# CPU smoke test (no data / GPU needed)
-python3 tests/smoke.py
+# CPU smoke tests (no data / GPU needed)
+python3 tests/smoke.py && python3 tests/smoke_stack.py
 ```
 
 ## Layout
 
-- `simloop/model.py` — the model: one looped block (RMSNorm, RoPE, SwiGLU, GQA, QK-norm), tied embeddings
-- `simloop/losses.py` — consistency loss + fallback terms (VICReg var/cov, progress hinge; default off) + collapse diagnostics
+- `simloop/stack.py` — E9 model: unlooped pre/post layers around one looped block, tied embeddings
+- `simloop/model.py` — E1–E8 model: every layer inside the loop (RMSNorm, RoPE, SwiGLU, GQA, QK-norm)
+- `simloop/losses.py` — consistency loss + fallback terms (VICReg var/cov, progress hinge) + collapse diagnostics
 - `simloop/data.py` — uint16 shard reader (random windows for train, deterministic tiling for eval)
-- `train.py` / `eval.py` / `probe.py` — entry points
-- `configs/` — one JSON per experiment
+- `train_stack.py` / `eval_stack.py` / `compare.py` — E9 entry points
+- `train.py` / `eval.py` / `probe.py` / `probe_lm.py` — E1–E8 entry points
+- `run_all.py` — one-command driver; dispatches on each config's `"arch"` key
+- `configs/` — one JSON per experiment (`stack_*` = E9, `phase*` = E1–E8)

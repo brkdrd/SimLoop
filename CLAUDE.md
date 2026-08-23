@@ -284,3 +284,55 @@ In priority order, from the evidence above:
 3. Keep a cross-token guard in every configuration (§8.3).
 4. Keep `aug_mode: "input"` so contraction stays measurable (§8.4, §8.5).
 5. E3's predictor asymmetry is the cheapest untested hypothesis.
+
+---
+
+# 9. E9 — looping as a training accelerator (current direction)
+
+Started 2026-08-23. A different question from §6, and the **anti-goal is
+inverted**: here idempotence is the *success* criterion, not the failure mode.
+
+## 9.1 The hypothesis (user's)
+
+Running the same layer several times may make it **train faster** — the layer
+is asked to produce in one application an output it is not yet good enough to
+produce, and repeating the application lets it get there over several easier
+steps. Two follow-ons: (a) once it learns to do the job in one application the
+extra loops stop changing the output and can be **dropped**; (b) if that does
+not happen on its own, train the *first* application to reproduce the depth-K
+output (deep-to-shallow self-distillation).
+
+**This is not progress on the §6 goal and must never be reported as such.**
+§6 asks how to make many loops keep paying; E9 asks whether loops are a useful
+piece of training scaffolding. If E9's loops do *not* become redundant, that
+is a negative result for E9 and a positive one for §6.
+
+## 9.2 Architecture and code
+
+`simloop/stack.py` (`StackedLoop`), separate from `SimLoop` so E1–E8 stay
+bit-reproducible. `embed → 1 layer → (1 looped layer)×K → 1 layer → tied head`,
+**9,962,496 params**, d_model 384, d_mlp 720, dropout 0, same tokenizer/shards/
+val split as E1–E8. `train_stack.py` / `eval_stack.py` / `compare.py`;
+`tests/smoke_stack.py` (14 checks). `run_all.py` dispatches on the config's
+`"arch"` key, so the Kaggle notebook is unchanged.
+
+## 9.3 Invariants this experiment depends on
+
+- **K is the only difference between runs.** Residual-init scaling counts
+  parameter blocks, not loop applications, so K=1/2/4/8 start from
+  bit-identical weights with the same seed and data order (smoke test [2]).
+  Any change that makes init depend on K destroys the comparison.
+- **k=0 must stay in every eval.** It bypasses the looped block, and it is the
+  only thing separating "one application now suffices" from "the block learned
+  the identity". The latter is the exact global minimum of the distillation
+  term (smoke test [6] confirms it scores 0).
+- **Report all four speed axes** (token / step / FLOP / wall-clock). Extra
+  loops are cheap here only because the tied head is a fixed 12.6 MFLOP/token
+  and one layer application is 8.5 — K=4 costs just 1.40x K=1. That ratio
+  moves toward K at larger d_model, so it is a scale caveat, not a free lunch.
+
+## 9.4 First CE-anchored models in the project
+
+Every E9 run is plain next-token prediction, which closes the biggest hole in
+§8.7: E1–E8 produced no reference perplexity at all. Whatever E9 concludes,
+its K=1 run is the `base_ce` number §8.9 asked for first.

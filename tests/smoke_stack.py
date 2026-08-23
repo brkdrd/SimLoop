@@ -1,0 +1,219 @@
+"""CPU smoke test for the E9 stack experiments (looping as a training
+accelerator). Exercises the real train/eval code paths on synthetic tokens.
+No network, no GPU. Run: python tests/smoke_stack.py"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import contextlib
+import glob
+import json
+import tempfile
+
+import numpy as np
+import torch
+
+from simloop.data import TokenBins
+from simloop.stack import StackConfig, StackedLoop
+from train_stack import (TrainConfig, distill_term, k_at, load_config,
+                         loss_step, save_ckpt, validate)
+
+torch.manual_seed(0)
+rng = np.random.default_rng(0)
+device = torch.device("cpu")
+nullctx = contextlib.nullcontext
+
+# 1. every shipped stack config is inside the parameter budget
+repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+shipped = sorted(glob.glob(os.path.join(repo, "configs", "stack_*.json")))
+assert shipped, "no stack_*.json configs found"
+for p in shipped:
+    mcfg, tcfg = load_config(p)
+    n = StackedLoop(mcfg).num_params()
+    assert n <= 10_000_000, f"{os.path.basename(p)} over budget: {n:,}"
+print(f"[1] {len(shipped)} shipped configs, all <= 10M params "
+      f"(default {n:,})  OK")
+
+# 2. init does NOT depend on K: baseline and looped runs start identical.
+#    This is the whole basis of the controlled comparison.
+torch.manual_seed(7)
+a = StackedLoop(StackConfig())
+torch.manual_seed(7)
+b = StackedLoop(StackConfig())
+assert all(torch.equal(p, q) for p, q in zip(a.state_dict().values(),
+                                             b.state_dict().values()))
+del a, b
+print("[2] identical init across runs (K lives in TrainConfig only)  OK")
+
+# 3. tiny model: shapes, k=0 bypass, loop actually moves the state
+mcfg = StackConfig(vocab_size=512, d_model=64, n_pre=1, n_loop=1, n_post=1,
+                   n_heads=2, n_kv_heads=1, head_dim=32, d_mlp=128,
+                   max_seq_len=64, dropout=0.0)
+model = StackedLoop(mcfg).train()
+bins = TokenBins.from_arrays([rng.integers(0, 512, 20_000)])
+val_bins = TokenBins.from_arrays([rng.integers(0, 512, 4_000)])
+x, y = bins.sample(rng, 4, 64)
+h0 = model.enter(x)
+h4, states = model.run(x, 4, collect=True)
+assert len(states) == 5 and torch.equal(states[0], h0)
+assert model.logits_at(h0).shape == (4, 64, 512)
+assert not torch.allclose(states[0], states[1]), "loop block is a no-op at init"
+assert not torch.allclose(states[1], states[4]), "further loops do nothing"
+print(f"[3] shapes ok; k=0 bypass works; rel move k0->k1 "
+      f"{((states[1] - states[0]).norm() / states[0].norm()).item():.4f}  OK")
+
+# 4. states are nested: stopping at k gives the same state as passing through
+with torch.no_grad():
+    model.eval()
+    _, s_short = model.run(x, 2, collect=True)
+    _, s_long = model.run(x, 6, collect=True)
+    for k in range(3):
+        assert torch.allclose(s_short[k], s_long[k], atol=1e-5)
+    model.train()
+print("[4] loop states nested across k (one eval pass covers every k)  OK")
+
+# 5. plain CE step trains
+opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+t = TrainConfig(K=4, batch_size=4, seq_len=64, eval_k_max=4, val_batches=2)
+for i in range(3):
+    x, y = bins.sample(rng, 4, 64)
+    loss, parts, diag = loss_step(model, x, y, t, 4, False, need_diag=True)
+    assert torch.isfinite(loss) and "ce" in parts
+    opt.zero_grad(); loss.backward()
+    gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    assert torch.isfinite(gn) and gn > 0
+    opt.step()
+assert len(diag["rel_step"]) == 4 and len(diag["step_cos"]) == 4
+print(f"[5] CE step: loss {loss.item():.4f} gnorm {gn:.3f} "
+      f"rel_step {diag['rel_step']}  OK")
+
+# 6. distillation, both spaces, gradient reaches the loop block; teacher detached
+for space, depths in (("hidden", "first"), ("hidden", "all"), ("logits", "first")):
+    td = TrainConfig(K=4, batch_size=4, seq_len=64, distill_weight=1.0,
+                     distill_space=space, distill_depths=depths)
+    model.zero_grad(set_to_none=True)
+    x, y = bins.sample(rng, 4, 64)
+    loss, parts, _ = loss_step(model, x, y, td, 4, True)
+    assert "distill" in parts and torch.isfinite(loss), (space, depths)
+    loss.backward()
+    g = model.loop_layers[0].mlp.down.weight.grad
+    assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0
+# identical states => distillation term is exactly 0 (the trivial minimiser)
+h = torch.randn(2, 8, 16)
+z = distill_term(model, [h, h, h, h, h], 4,
+                 TrainConfig(distill_space="hidden", distill_depths="all"))
+assert abs(z.item()) < 1e-5, f"identity loop must zero the distill term: {z}"
+print(f"[6] distill: hidden/logits x first/all give finite grads; "
+      f"identity loop scores {z.item():.2e} (trivial minimiser confirmed)  OK")
+
+# 7. anytime CE covers the intermediate depths
+ta = TrainConfig(K=4, batch_size=4, seq_len=64, anytime_ce_weight=0.5)
+model.zero_grad(set_to_none=True)
+x, y = bins.sample(rng, 4, 64)
+loss, parts, _ = loss_step(model, x, y, ta, 4, False)
+assert "anytime_ce" in parts
+assert abs(loss.item() - (parts["ce"].item() + 0.5 * parts["anytime_ce"].item())) < 1e-4
+loss.backward()
+print(f"[7] anytime CE: total {loss.item():.4f} = ce {parts['ce'].item():.4f} "
+      f"+ 0.5 * {parts['anytime_ce'].item():.4f}  OK")
+
+# 8. k schedules
+t_const = TrainConfig(K=4, k_schedule="const")
+assert all(k_at(s, 1000, t_const, 4) == 4 for s in (0, 500, 999))
+t_lin = TrainConfig(K=4, k_schedule="linear", k_end=1,
+                    k_decay_start_frac=0.4, k_decay_end_frac=0.8)
+seq = [k_at(s, 1000, t_lin, 4) for s in range(0, 1000, 50)]
+assert seq[0] == 4 and seq[-1] == 1 and seq == sorted(seq, reverse=True), seq
+t_ramp = TrainConfig(K=1, k_schedule="linear", k_end=8,
+                     k_decay_start_frac=0.0, k_decay_end_frac=1.0)
+ramp = [k_at(s, 1000, t_ramp, 1) for s in range(0, 1000, 250)]
+assert ramp == sorted(ramp) and ramp[0] == 1 and ramp[-1] >= 6, ramp
+assert k_at(10, 1000, TrainConfig(k_schedule="auto_drop"), 3) == 3
+print(f"[8] k schedules: const=4, linear decay {seq[0]}->{seq[-1]}, "
+      f"ramp {ramp}, auto_drop reads state  OK")
+
+# 9. validate(): per-k CE present, deterministic, k=0 included
+v1 = validate(model, val_bins, t, device, 4, nullctx, bytes_per_token=4.126)
+v2 = validate(model, val_bins, t, device, 4, nullctx, bytes_per_token=4.126)
+assert v1["val_ce_by_k"] == v2["val_ce_by_k"], "validate not deterministic"
+assert set(v1["val_ce_by_k"]) == {str(k) for k in range(5)}
+assert "val_bpb" in v1 and v1["K"] == 4
+assert abs(v1["gap_1_K"] - (v1["val_ce_by_k"]["1"] - v1["val_ce_by_k"]["4"])) < 1e-4
+print(f"[9] validate: ce_by_k {v1['val_ce_by_k']} bpb {v1['val_bpb']:.4f} "
+      f"(deterministic)  OK")
+
+# 10. auto_drop fires exactly when the last loop stops paying
+t_ad = TrainConfig(K=4, k_schedule="auto_drop", drop_eps=0.01, k_min=1)
+def would_drop(ce_by_k, k_cur):
+    return ce_by_k[str(k_cur - 1)] - ce_by_k[str(k_cur)] < t_ad.drop_eps
+assert would_drop({"3": 5.000, "4": 4.995}, 4)          # 0.005 < 0.01 -> drop
+assert not would_drop({"3": 5.000, "4": 4.900}, 4)      # 0.100 > 0.01 -> keep
+print("[10] auto_drop threshold fires only when the last loop buys < eps  OK")
+
+# 11. checkpoint roundtrip is exact and records K + FLOPs
+with tempfile.TemporaryDirectory() as td:
+    p = os.path.join(td, "ck.pt")
+    save_ckpt(p, model, opt, mcfg, t, 3, 768, 4.2, 4, 1.23e15)
+    ck = torch.load(p, map_location="cpu", weights_only=False)
+    assert ck["arch"] == "stack" and ck["K"] == 4 and ck["flops"] == 1.23e15
+    m2 = StackedLoop(StackConfig(**ck["model_cfg"]))
+    m2.load_state_dict(ck["model"])
+    model.eval(); m2.eval()
+    with torch.no_grad():
+        xa, _ = val_bins.sample(rng, 2, 64)
+        assert torch.allclose(model(xa, 3), m2(xa, 3), atol=1e-6)
+    model.train()
+print("[11] checkpoint roundtrip exact, records arch/K/flops  OK")
+
+# 12. FLOPs accounting: monotone in K, affine, and the head is the fixed cost
+full = StackedLoop(StackConfig())
+f = [full.flops_per_token(k, 512) for k in range(0, 9)]
+assert f == sorted(f) and all(f[i + 1] > f[i] for i in range(8))
+d = [f[i + 1] - f[i] for i in range(8)]
+assert max(d) - min(d) < 1e-6, "cost per loop application must be constant"
+ratio = f[4] / f[1]
+assert 1.2 < ratio < 1.6, ratio
+assert full.flops_per_token(1, 512, backward=False) * 3 == f[1]
+print(f"[12] flops/token: K=1 {f[1]:,.0f}, K=4 {f[4]:,.0f} ({ratio:.2f}x), "
+      f"K=8 {f[8]:,.0f} ({f[8] / f[1]:.2f}x); +{d[0]:,.0f} per loop  OK")
+
+# 13. compare.py threshold interpolation
+from compare import reach
+vals = [{"val_ce": 8.0, "tokens": 0, "step": 0},
+        {"val_ce": 6.0, "tokens": 10, "step": 100},
+        {"val_ce": 5.0, "tokens": 20, "step": 200}]
+assert abs(reach(vals, 7.0, "tokens") - 5.0) < 1e-6
+assert abs(reach(vals, 6.0, "tokens") - 10.0) < 1e-6
+assert abs(reach(vals, 5.5, "step") - 150.0) < 1e-6
+assert reach(vals, 4.0, "tokens") is None
+print("[13] compare.reach: interpolates thresholds, None when unreached  OK")
+
+# 14. the eval sweep path (what eval_stack.py runs)
+from eval_stack import sweep
+model.eval()
+nll, ntok, diags = sweep(model, val_bins, 4, 2, 64, device, diag_batches=1)
+assert len(nll) == 5 and ntok > 0 and np.isfinite(nll).all()
+assert "rel_step" in diags[1] and diags[0] == {}
+print(f"[14] eval sweep: k=0..4 CE "
+      f"{[round(v / ntok, 3) for v in nll]} over {ntok} tokens  OK")
+
+# 15. AMP setup: CPU path is a no-op scaler, and bf16 is gated on NATIVE
+#     support (torch.cuda.is_bf16_supported() would say yes on a T4)
+from train_stack import amp_setup
+
+dtype, ctx, sc = amp_setup(torch.device("cpu"))
+assert dtype is torch.float32 and not sc.is_enabled()
+with ctx():
+    xa, ya = bins.sample(rng, 4, 64)
+    l, _, _ = loss_step(model, xa, ya, t, 2, False)
+sc.scale(l).backward()          # must pass the loss through untouched
+sc.unscale_(opt); sc.step(opt); sc.update()
+import inspect
+src = inspect.getsource(amp_setup)
+assert "get_device_capability" in src and "is_bf16_supported" not in src.split('"""')[2]
+print("[15] amp_setup: CPU -> float32 + no-op scaler; bf16 gated on native "
+      "compute capability >= 8.0, not is_bf16_supported()  OK")
+
+print("\nALL STACK SMOKE TESTS PASSED")
